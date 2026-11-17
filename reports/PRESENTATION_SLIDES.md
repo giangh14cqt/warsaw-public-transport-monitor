@@ -102,6 +102,9 @@
 | **Suburban Bus** *($165\text{k}$)* | **TWFE Panel (WLS)** | 28.08s | 42.96s | 20.12s | 98.45% | +0.0346 | 28.18s | 25.12s | 31.41s | 26.18s |
 | | **LightGBM (Huber)** | **23.88s** | **38.28s** | **16.73s** | **83.74%** | **+0.2331** | **23.97s** | **21.40s** | **26.92s** | **22.15s** |
 | | **CatBoost (Huber)** | 25.35s | 40.08s | 17.90s | 88.87% | +0.1593 | 25.45s | 22.63s | 28.48s | 23.56s |
+| **Night Bus** *($38\text{k}$)* | **TWFE Panel (WLS)** | 26.00s | 34.70s | 21.44s | 100.13% | +0.0161 | 26.00s | 26.12s | — | 26.00s |
+| | **LightGBM (Huber)** | **21.30s** | **29.30s** | **17.23s** | **82.04%** | **+0.2986** | **21.30s** | **25.77s** | — | **21.30s** |
+| | **CatBoost (Huber)** | 23.11s | 31.42s | 18.74s | 88.99% | +0.1934 | 23.11s | 27.38s | — | 23.11s |
 
 ### Key Empirical Findings:
 1. **Non-Linear Boost over Linear TWFE**: On first-differenced link running delay ($\Delta t_{\text{run}}$), LightGBM increases out-of-sample $R^2$ by **4.7x to 16.9x** over TWFE ($+0.1329$ vs $+0.0266$ pooled; $+0.3918$ on Urban Trams; $+0.2331$ on Suburban Buses).
@@ -122,14 +125,25 @@ $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is
 
 ---
 
-## Slide 7: Global Delay Attribution (TreeSHAP)
+## Slide 7: Global & Cohort-Stratified Delay Attribution (TreeSHAP)
 
-### Decomposing Delay Drivers Across Operational Domains
-- **Fleet & Corridor Topology (`signalized_intersection_count` [SHAP `3.12`], `tortuosity_ratio` [`1.88`], `is_tram` [`1.67`], `actual_path_length_meters` [`1.66`], `segment_length_meters` [`1.03`])**: Primary structural determinants of inter-stop running time variance.
-- **Upstream Delay & Recovery (`headway_deviation` [`2.91`], `prev_stop_delay` [`2.89`], `trip_progress` [`1.40`], and interaction `prev_stop_delay × headway_deviation` [`1.31`])**: Captures early-departure pacing, schedule slack absorption, upstream delay carryover, and vehicle bunching dynamics.
-- **Exact Additivity**: Verified across 24 features ($E[f(X)] = +5.25\text{s}$ positive net link running delay drift, $\max |\Delta| = 2.34 \times 10^{-13}\text{s}$).
+### Decomposing Delay Drivers Across Pooled & Modal Cohorts ($\max |\Delta| \le 3.3 \times 10^{-13}\text{s}$)
 
-*Exhibit*: `reports/figures/xai/shap_beeswarm_summary.png`, `reports/figures/xai/shap_waterfall_extreme_case_1.png`
+| Policy Domain Group | Pooled ($+5.16\text{s}$) | Urban Tram ($+2.94\text{s}$) | Urban Bus ($+6.83\text{s}$) | Suburban Bus ($+6.63\text{s}$) | Night Bus ($+2.56\text{s}$) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Infrastructure Geometry** | **21.4%** | **31.4%** | **25.6%** | **32.6%** | **41.2%** |
+| **Infrastructure Bottlenecks** | **17.6%** | **18.5%** | **17.3%** | **22.2%** | **16.3%** |
+| **Operational Delay Propagation** | **16.1%** | **17.3%** | **13.7%** | **11.1%** | **9.8%** |
+| **Operational Dispatch Regularity** | **10.9%** | **13.1%** | **9.7%** | 3.8% | **8.7%** |
+| **Meteorological Conditions** | **10.3%** | 4.3% | **16.3%** | 6.8% | **8.6%** |
+| **Operational Schedule Profile** | 6.7% | 6.2% | 7.6% | **8.8%** | **9.2%** |
+| **Temporal Congestion Peaks** | 6.4% | 2.8% | 7.6% | **8.9%** | 3.0% |
+
+- **Urban Tram**: Driven by rail dispatch & upstream propagation (`prev_stop_delay` `17.3%`, `headway_deviation` `13.1%`), insulated from weather (`4.3%`) & peak congestion (`2.8%`).
+- **Urban vs. Suburban Bus**: Urban buses are highly weather-sensitive (`16.3%`); suburban buses are dominated by arterial signals (`16.4%` #1 feature) and commuter peak hours (`8.9%`).
+- **Night Bus (`N01–N95`)**: Free of rush-hour congestion, route geometry (`41.2%`), schedule pacing (`prev_stop_delay` `9.8%`, `trip_progress` `9.2%`), and *Dworzec Centralny* pulse synchronization (`8.7%`) govern link running times.
+
+*Exhibit*: `reports/figures/xai/shap_beeswarm_summary.png`, `reports/figures/xai/shap_group_comparison_by_cohort.png`, `reports/figures/xai/shap_beeswarm_{urban_tram,urban_bus,suburban_bus,night_bus}.png`
 
 ---
 

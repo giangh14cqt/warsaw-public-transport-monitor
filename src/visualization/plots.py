@@ -29,6 +29,7 @@ def plot_shap_beeswarm(
     explanation: Any,
     output_path: Union[str, Path],
     max_display: int = 25,
+    title: Optional[str] = None,
 ) -> str:
     """Generate and save global TreeSHAP Beeswarm summary plot."""
     _ensure_dir(output_path)
@@ -37,7 +38,7 @@ def plot_shap_beeswarm(
     plt.figure(figsize=(10, 9), dpi=300)
     shap.plots.beeswarm(explanation, max_display=max_display, show=False)
     plt.title(
-        "Warsaw Transit Delay Telemetry: Global TreeSHAP Feature Attribution",
+        title or "Warsaw Transit Delay Telemetry: Global TreeSHAP Feature Attribution",
         fontsize=12,
         pad=12,
     )
@@ -109,6 +110,76 @@ def plot_shap_grouped_importance(
     plt.savefig(str(output_path), bbox_inches="tight")
     plt.close("all")
     logger.info(f"Saved grouped SHAP importance plot to: {output_path}")
+    return str(output_path)
+
+
+def plot_shap_cohort_group_comparison(
+    cohort_group_df: pd.DataFrame,
+    output_path: Union[str, Path],
+) -> str:
+    """Generate and save a side-by-side grouped bar chart comparing policy domain SHAP shares across cohorts."""
+    _ensure_dir(output_path)
+    set_publication_style()
+
+    cohort_labels = {
+        "pooled": "Pooled",
+        "urban_tram": "Urban Tram (1-79)",
+        "urban_bus": "Urban Bus (100-599)",
+        "suburban_bus": "Suburban Bus (700-899)",
+        "night_bus": "Night Bus (N01-N95)",
+    }
+    cohort_order = [
+        c for c in ["pooled", "urban_tram", "urban_bus", "suburban_bus", "night_bus"]
+        if c in cohort_group_df["cohort"].unique()
+    ]
+    top_groups = [
+        "Infrastructure Geometry",
+        "Infrastructure Bottlenecks",
+        "Operational Delay Propagation",
+        "Operational Dispatch Regularity",
+        "Meteorological Conditions",
+        "Operational Schedule Profile",
+        "Temporal Congestion Peaks",
+    ]
+    top_groups = [g for g in top_groups if g in cohort_group_df["group"].unique()]
+
+    fig, ax = plt.subplots(figsize=(12, 6.5), dpi=300)
+    y_pos = np.arange(len(top_groups))
+    n_cohorts = max(len(cohort_order), 1)
+    bar_height = 0.78 / n_cohorts
+    palette = ["#2b5c8f", "#d95f02", "#7570b3", "#1b9e77", "#e7298a"]
+
+    for idx, cohort in enumerate(cohort_order):
+        sub = cohort_group_df[cohort_group_df["cohort"] == cohort].set_index("group")
+        vals = [float(sub.loc[g, "relative_impact_pct"]) if g in sub.index else 0.0 for g in top_groups]
+        offset = (idx - (n_cohorts - 1) / 2.0) * bar_height
+        ax.barh(
+            y_pos + offset,
+            vals,
+            height=bar_height * 0.92,
+            label=cohort_labels.get(cohort, cohort),
+            color=palette[idx % len(palette)],
+            edgecolor="black",
+            linewidth=0.5,
+            alpha=0.88,
+        )
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(top_groups, fontsize=10)
+    ax.invert_yaxis()
+    ax.set_xlabel("Relative TreeSHAP Attribution Share (%)", fontsize=11, fontweight="bold")
+    ax.set_title(
+        "Cross-Cohort TreeSHAP Policy Domain Attribution: Tram vs. Urban, Suburban & Night Bus",
+        fontsize=12,
+        fontweight="bold",
+        pad=12,
+    )
+    ax.grid(axis="x", linestyle=":", alpha=0.6)
+    ax.legend(loc="lower right", framealpha=0.92, fontsize=9.5)
+    plt.tight_layout()
+    plt.savefig(str(output_path), bbox_inches="tight")
+    plt.close("all")
+    logger.info(f"Saved cohort group SHAP comparison plot to: {output_path}")
     return str(output_path)
 
 

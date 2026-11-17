@@ -143,7 +143,7 @@ def main():
         "--cohort",
         type=str,
         default="stratified",
-        choices=["all", "stratified", "urban_tram", "urban_bus", "suburban_bus"],
+        choices=["all", "stratified", "urban_tram", "urban_bus", "suburban_bus", "night_bus"],
         help="Transit cohort to evaluate: all (pooled), stratified (all cohorts), or specific cohort.",
     )
     parser.add_argument(

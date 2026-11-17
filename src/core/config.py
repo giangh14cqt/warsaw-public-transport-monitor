@@ -192,8 +192,8 @@ class FeatureRegistry:
             "precip_lag_1h",
             "precip_3h_cumulative",
             "temperature_c",
-            "relative_humidity",
             "wind_speed_ms",
+            "freezing_rain_flag",
         ]
     )
 

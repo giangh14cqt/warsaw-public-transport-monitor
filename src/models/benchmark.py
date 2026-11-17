@@ -92,7 +92,7 @@ def run_benchmark(
     sample_size : int
         Maximum observations to evaluate.
     cohort : Optional[str]
-        Optional transit cohort to filter on ('urban_tram', 'urban_bus', 'suburban_bus', 'all').
+        Optional transit cohort to filter on ('urban_tram', 'urban_bus', 'suburban_bus', 'night_bus', 'all').
     exclude_terminals : bool
         Whether to filter out terminal turnaround layover stops (default: True).
     objective : str
@@ -259,8 +259,9 @@ def run_stratified_benchmark(
     - urban_tram (Trams on tracks/ROW)
     - urban_bus (City core routes 100-599)
     - suburban_bus (Regional feeder routes 700-899 & L-lines)
+    - night_bus (Overnight routes N01-N95)
     """
-    target_cohorts = cohorts or ["pooled", "urban_tram", "urban_bus", "suburban_bus"]
+    target_cohorts = cohorts or ["pooled", "urban_tram", "urban_bus", "suburban_bus", "night_bus"]
     all_results = []
 
     for c in target_cohorts:

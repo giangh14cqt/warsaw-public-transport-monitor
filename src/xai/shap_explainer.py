@@ -22,7 +22,11 @@ import pandas as pd
 import shap
 
 from src.core.config import features, paths
-from src.visualization.plots import plot_shap_beeswarm, plot_shap_waterfall
+from src.visualization.plots import (
+    plot_shap_beeswarm,
+    plot_shap_cohort_group_comparison,
+    plot_shap_waterfall,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,8 @@ class TreeSHAPExplainer:
         self.base_value: float = 0.0
         self.max_additivity_error: float = 0.0
         self.X_explained: Optional[pd.DataFrame] = None
+        self._raw_X_explained: Optional[pd.DataFrame] = None
+        self._raw_shap_values: Optional[np.ndarray] = None
 
     def fit_explainer(self) -> shap.TreeExplainer:
         """Initialize shap.TreeExplainer on the underlying tree ensemble."""
@@ -76,6 +82,7 @@ class TreeSHAPExplainer:
         X: pd.DataFrame,
         max_samples: int = 2000,
         random_state: int = 42,
+        coalesce_precipitation: bool = True,
     ) -> shap.Explanation:
         """
         Compute TreeSHAP values for input dataset X.
@@ -88,6 +95,10 @@ class TreeSHAPExplainer:
             Maximum number of samples to explain (default 2000 for high efficiency).
         random_state : int
             Seed for deterministic sampling.
+        coalesce_precipitation : bool
+            If True (default), coalesces collinear lagged precipitation features
+            (`precip_lag_1h`, `precip_3h_cumulative`) into `precipitation_mm` via
+            exact Shapley additivity so XAI outputs show a single unified feature.
 
         Returns
         -------
@@ -121,26 +132,59 @@ class TreeSHAPExplainer:
             elif X_eval[c].isna().any():
                 X_eval[c] = X_eval[c].fillna(0.0)
 
-        self.X_explained = X_eval
-        if self.feature_names is None:
-            self.feature_names = list(X_eval.columns)
-
         explanation = self.explainer(X_eval)
-        self.explanation = explanation
-        self.shap_values = explanation.values
+        raw_vals = np.asarray(explanation.values, dtype=float)
+        self._raw_X_explained = X_eval.copy()
+        self._raw_shap_values = raw_vals.copy()
+
         if hasattr(explanation, "base_values"):
             bv = explanation.base_values
             self.base_value = float(bv[0]) if isinstance(bv, (list, np.ndarray)) else float(bv)
 
         try:
             preds = np.asarray(self.model.predict(X_eval), dtype=float)
-            recon = self.base_value + np.sum(self.shap_values, axis=1)
+            recon = self.base_value + np.sum(raw_vals, axis=1)
             self.max_additivity_error = float(np.max(np.abs(preds - recon)))
         except Exception:
             self.max_additivity_error = 0.0
 
+        lag_cols = [
+            c
+            for c in ("precip_lag_1h", "precip_3h_cumulative", "freezing_rain_flag")
+            if c in X_eval.columns
+        ]
+        if coalesce_precipitation and "precipitation_mm" in X_eval.columns and lag_cols:
+            cols = list(X_eval.columns)
+            p_idx = cols.index("precipitation_mm")
+            lag_indices = [cols.index(c) for c in lag_cols]
+
+            coalesced_vals = raw_vals.copy()
+            for l_idx in lag_indices:
+                coalesced_vals[:, p_idx] += coalesced_vals[:, l_idx]
+
+            keep_mask = [i for i, c in enumerate(cols) if c not in lag_cols]
+            coalesced_vals = coalesced_vals[:, keep_mask]
+            X_coalesced = X_eval.drop(columns=lag_cols).copy()
+
+            explanation = shap.Explanation(
+                values=coalesced_vals,
+                base_values=explanation.base_values,
+                data=X_coalesced.to_numpy(dtype=float),
+                feature_names=list(X_coalesced.columns),
+            )
+            self.X_explained = X_coalesced
+            self.shap_values = coalesced_vals
+            self.feature_names = list(X_coalesced.columns)
+        else:
+            self.X_explained = X_eval
+            self.shap_values = raw_vals
+            if self.feature_names is None:
+                self.feature_names = list(X_eval.columns)
+
+        self.explanation = explanation
+
         logger.info(
-            f"Computed TreeSHAP values across {len(X_eval)} observations and {X_eval.shape[1]} features. "
+            f"Computed TreeSHAP values across {len(self.X_explained)} observations and {self.X_explained.shape[1]} features. "
             f"Base value E[f(X)]={self.base_value:.2f}s (max additivity diff={self.max_additivity_error:.2e}s)"
         )
         return explanation
@@ -185,10 +229,86 @@ class TreeSHAPExplainer:
         )
         return grouped.sort_values(by="mean_abs_shap", ascending=False).reset_index(drop=True)
 
+    def get_precipitation_intensity_attribution(self) -> pd.DataFrame:
+        """
+        Quantify continuous rainfall intensity attribution across meteorological tiers:
+        Dry (0.0 mm/h), Light Drizzle (0.1-0.5 mm/h), Moderate Rain (0.6-1.5 mm/h),
+        and Heavy Rain (>1.5 mm/h), reporting both standalone `precipitation_mm`
+        and the exact additive Shapley coalition across all precipitation features
+        (`precipitation_mm` + `precip_lag_1h` + `precip_3h_cumulative` + `freezing_rain_flag`).
+        """
+        if self.shap_values is None or self.X_explained is None:
+            raise RuntimeError("Must call explain() before calculating precipitation attribution.")
+
+        X_src = self._raw_X_explained if self._raw_X_explained is not None else self.X_explained
+        shap_src = self._raw_shap_values if self._raw_shap_values is not None else self.shap_values
+
+        cols = list(X_src.columns)
+        if "precipitation_mm" not in cols:
+            return pd.DataFrame()
+
+        precip_coalition_cols = [
+            c
+            for c in (
+                "precipitation_mm",
+                "precip_lag_1h",
+                "precip_3h_cumulative",
+                "freezing_rain_flag",
+            )
+            if c in cols
+        ]
+        coalition_idx = [cols.index(c) for c in precip_coalition_cols]
+        precip_mm_idx = cols.index("precipitation_mm")
+
+        precip_mm_vals = X_src["precipitation_mm"].to_numpy(dtype=float)
+        precip_3h_vals = (
+            X_src["precip_3h_cumulative"].to_numpy(dtype=float)
+            if "precip_3h_cumulative" in cols
+            else precip_mm_vals
+        )
+        shap_precip_mm = shap_src[:, precip_mm_idx]
+        shap_coalition = shap_src[:, coalition_idx].sum(axis=1)
+
+        tiers = pd.cut(
+            precip_mm_vals,
+            bins=[-0.01, 0.0, 0.5, 1.5, 1000.0],
+            labels=[
+                "0: Dry (0.0 mm/h)",
+                "1: Light (0.1-0.5 mm/h)",
+                "2: Moderate (0.6-1.5 mm/h)",
+                "3: Heavy (>1.5 mm/h)",
+            ],
+        )
+        tier_df = pd.DataFrame(
+            {
+                "rain_intensity_tier": tiers,
+                "precip_mm": precip_mm_vals,
+                "precip_3h_mm": precip_3h_vals,
+                "abs_shap_precip_mm": np.abs(shap_precip_mm),
+                "abs_shap_rain_coalition": np.abs(shap_coalition),
+            }
+        )
+        summary = (
+            tier_df.groupby("rain_intensity_tier", observed=False)
+            .agg(
+                n_obs=("precip_mm", "count"),
+                mean_precip_mm=("precip_mm", "mean"),
+                max_precip_mm=("precip_mm", "max"),
+                mean_precip_3h_mm=("precip_3h_mm", "mean"),
+                mean_abs_shap_precip_mm=("abs_shap_precip_mm", "mean"),
+                mean_abs_shap_rain_coalition=("abs_shap_rain_coalition", "mean"),
+                max_abs_shap_rain_coalition=("abs_shap_rain_coalition", "max"),
+            )
+            .reset_index()
+            .fillna(0.0)
+        )
+        return summary
+
     def plot_summary(
         self,
         output_path: Optional[str] = "reports/figures/xai/shap_beeswarm_summary.png",
         max_display: int = 25,
+        title: Optional[str] = None,
     ) -> str:
         """
         Generate and export global TreeSHAP Beeswarm summary plot.
@@ -199,7 +319,9 @@ class TreeSHAPExplainer:
         if not output_path:
             return ""
 
-        return plot_shap_beeswarm(self.explanation, output_path, max_display=max_display)
+        return plot_shap_beeswarm(
+            self.explanation, output_path, max_display=max_display, title=title
+        )
 
     def plot_waterfall(
         self,
@@ -357,8 +479,11 @@ def run_shap_pipeline(
     objective: str = "huber",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    split_by_cohort: bool = True,
+    cohorts: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Execute end-to-end TreeSHAP attribution diagnostics workflow."""
+    """Execute end-to-end TreeSHAP attribution diagnostics workflow (pooled + stratified cohorts)."""
+    from src.core.constants import classify_cohort_series
     from src.fusion.sampling import load_feature_mart_sample
     from src.models.gbm import GradientBoostingBenchmark
     from src.models.validation import PurgedTemporalBlockSplitter
@@ -367,6 +492,8 @@ def run_shap_pipeline(
     mart_path_str = feature_mart_path or paths.get_feature_mart_str()
     out_dir_str = output_dir or str(paths.figures_xai)
     os.makedirs(out_dir_str, exist_ok=True)
+    tables_xai_dir = str(paths.tables_dir / "xai")
+    os.makedirs(tables_xai_dir, exist_ok=True)
 
     date_where = ""
     if start_date or end_date:
@@ -424,10 +551,24 @@ def run_shap_pipeline(
                 top_extreme = cand_with_pred.sort_values(by="_pred", ascending=False).head(10).drop(columns=["_pred"])
         except Exception:
             top_extreme = cand_extreme.sort_values(by=target_col, ascending=False).head(10)
-        rem_sample = test_df.drop(index=top_extreme.index, errors="ignore").sample(
-            n=min(990, max(1, len(test_df) - len(top_extreme))), random_state=42
+        rem_Pool = test_df.drop(index=top_extreme.index, errors="ignore")
+        rain_supp = pd.DataFrame()
+        if "precipitation_mm" in df.columns:
+            test_mod_rain = rem_Pool[rem_Pool["precipitation_mm"] > 0.5]
+            if len(test_mod_rain) < 20:
+                full_mod_rain = df.drop(index=top_extreme.index, errors="ignore")
+                full_mod_rain = full_mod_rain[full_mod_rain["precipitation_mm"] > 0.5]
+                if not full_mod_rain.empty:
+                    rain_supp = full_mod_rain.sample(
+                        n=min(40, len(full_mod_rain)), random_state=42
+                    )
+                    rem_Pool = rem_Pool.drop(index=rain_supp.index, errors="ignore")
+
+        n_rem = max(1, 1000 - len(top_extreme) - len(rain_supp))
+        rem_sample = rem_Pool.sample(
+            n=min(n_rem, max(1, len(rem_Pool))), random_state=42
         )
-        eval_test_df = pd.concat([top_extreme, rem_sample])
+        eval_test_df = pd.concat([top_extreme, rain_supp, rem_sample])
     else:
         eval_test_df = test_df
     explainer.explain(eval_test_df[valid_features], max_samples=1000)
@@ -435,13 +576,130 @@ def run_shap_pipeline(
     beeswarm_path = explainer.plot_summary(os.path.join(out_dir_str, "shap_beeswarm_summary.png"))
     mean_shap_df = explainer.get_mean_absolute_shap()
     group_df = explainer.get_feature_group_attribution()
+    precip_df = explainer.get_precipitation_intensity_attribution()
+    if not precip_df.empty:
+        precip_df.to_csv(os.path.join(tables_xai_dir, "shap_precipitation_intensity.csv"), index=False)
     cases = explainer.diagnose_extreme_delays(eval_test_df, out_dir_str, top_k=2)
+
+    cohort_shap_results: Dict[str, Any] = {}
+    if split_by_cohort:
+        target_cohorts = cohorts or ["urban_tram", "urban_bus", "suburban_bus", "night_bus"]
+        cohort_labels = {
+            "urban_tram": "Urban Tram (1-79)",
+            "urban_bus": "Urban Bus (100-599)",
+            "suburban_bus": "Suburban Bus (700-899)",
+            "night_bus": "Night Bus (N01-N95)",
+        }
+
+        all_cohort_shap_dfs: List[pd.DataFrame] = []
+        all_cohort_group_dfs: List[pd.DataFrame] = []
+
+        # Include pooled as baseline reference in the cross-cohort comparison tables
+        p_shap = mean_shap_df.copy()
+        p_shap.insert(0, "base_value", round(explainer.base_value, 4))
+        p_shap.insert(0, "cohort", "pooled")
+        all_cohort_shap_dfs.append(p_shap)
+
+        p_grp = group_df.copy()
+        p_grp.insert(0, "cohort", "pooled")
+        all_cohort_group_dfs.append(p_grp)
+
+        df_with_cohort = df.copy()
+        df_with_cohort["_cohort"] = classify_cohort_series(df_with_cohort)
+
+        for c_name in target_cohorts:
+            c_df = df_with_cohort[df_with_cohort["_cohort"] == c_name].drop(columns=["_cohort"]).copy()
+            # If cohort is rare in the pooled subsample (e.g. night_bus or suburban_bus), pull a dedicated cohort sample
+            if len(c_df) < 10000 and os.path.exists(mart_path_str):
+                try:
+                    c_where = f"transit_cohort = '{c_name}'"
+                    if date_where and date_where != "1=1":
+                        c_where = f"({date_where}) AND {c_where}"
+                    c_loaded = load_feature_mart_sample(
+                        mart_path=mart_path_str,
+                        sample_size=sample_size,
+                        strategy=sampling_strategy,
+                        date_where_sql=c_where,
+                        seed=42,
+                    )
+                    if "is_terminal_stop" in c_loaded.columns:
+                        c_loaded = c_loaded[c_loaded["is_terminal_stop"] == False].copy()
+                    if len(c_loaded) > len(c_df):
+                        c_df = c_loaded
+                except Exception as e:
+                    logger.warning(f"Could not load dedicated cohort sample for {c_name}: {e}")
+
+            if len(c_df) < 50:
+                logger.info(f"Skipping TreeSHAP for cohort '{c_name}' (insufficient observations: {len(c_df)}).")
+                continue
+
+            # Exclude constant mode/peak indicators within single-mode or overnight cohorts
+            c_features = [f for f in valid_features if f != "is_tram"]
+            if c_name == "night_bus":
+                c_features = [f for f in c_features if f != "is_peak_hour"]
+
+            try:
+                c_train, c_val, c_test = splitter.split(c_df, train_ratio=0.6, val_ratio=0.2)
+                if len(c_train) < 20 or len(c_test) < 10:
+                    continue
+                logger.info(
+                    f"Training cohort LightGBM & computing TreeSHAP for '{c_name}' "
+                    f"(train={len(c_train):,}, test={len(c_test):,})..."
+                )
+                c_gbm = GradientBoostingBenchmark(
+                    target_col=target_col, model_type="lightgbm", objective=objective
+                )
+                c_gbm.train(c_train, c_val, c_features, n_estimators=200)
+
+                c_explainer = TreeSHAPExplainer(c_gbm)
+                c_explainer.explain(c_test[c_features], max_samples=1000)
+
+                c_title = f"TreeSHAP Feature Attribution: {cohort_labels.get(c_name, c_name)}"
+                c_beeswarm_path = c_explainer.plot_summary(
+                    os.path.join(out_dir_str, f"shap_beeswarm_{c_name}.png"),
+                    title=c_title,
+                )
+                c_shap_df = c_explainer.get_mean_absolute_shap()
+                c_grp_df = c_explainer.get_feature_group_attribution()
+
+                c_shap_export = c_shap_df.copy()
+                c_shap_export.insert(0, "base_value", round(c_explainer.base_value, 4))
+                c_shap_export.insert(0, "cohort", c_name)
+                all_cohort_shap_dfs.append(c_shap_export)
+
+                c_grp_export = c_grp_df.copy()
+                c_grp_export.insert(0, "cohort", c_name)
+                all_cohort_group_dfs.append(c_grp_export)
+
+                cohort_shap_results[c_name] = {
+                    "base_value": round(c_explainer.base_value, 4),
+                    "beeswarm_path": c_beeswarm_path,
+                    "mean_shap": c_shap_df.to_dict(orient="records"),
+                    "group_attribution": c_grp_df.to_dict(orient="records"),
+                }
+            except Exception as e:
+                logger.warning(f"Failed cohort TreeSHAP for '{c_name}': {e}")
+
+        if len(all_cohort_shap_dfs) > 1:
+            pd.concat(all_cohort_shap_dfs, ignore_index=True).to_csv(
+                os.path.join(tables_xai_dir, "shap_by_cohort.csv"), index=False
+            )
+            combined_grp_df = pd.concat(all_cohort_group_dfs, ignore_index=True)
+            combined_grp_df.to_csv(
+                os.path.join(tables_xai_dir, "shap_group_by_cohort.csv"), index=False
+            )
+            plot_shap_cohort_group_comparison(
+                combined_grp_df,
+                os.path.join(out_dir_str, "shap_group_comparison_by_cohort.png"),
+            )
 
     return {
         "beeswarm_path": beeswarm_path,
         "mean_shap": mean_shap_df.to_dict(orient="records"),
         "group_attribution": group_df.to_dict(orient="records"),
+        "precipitation_intensity": precip_df.to_dict(orient="records"),
         "cases": cases,
+        "cohort_shap": cohort_shap_results,
     }
 
 

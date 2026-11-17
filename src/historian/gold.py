@@ -266,6 +266,42 @@ class GoldStopEventReconstructor:
         trip_stops_df = con.execute(stops_query, unique_trips).df()
         con.close()
 
+        # Check if there are early-morning N-line fixes (00:00-11:59 local on date_str) belonging to prev_date_str
+        route_upper_s = matched_df["route_id"].astype(str).str.upper()
+        is_n_mask = route_upper_s.str.startswith("N")
+        local_date_s = matched_df["gps_time_str"].astype(str).str.slice(0, 10)
+        local_hour_s = pd.to_numeric(matched_df["gps_time_str"].astype(str).str.slice(11, 13), errors="coerce").fillna(0).astype(int)
+        is_early_n_mask = is_n_mask & (local_date_s == date_str) & (local_hour_s < 12)
+        prev_date_str = (
+            datetime.datetime.strptime(date_str, "%Y-%m-%d") - datetime.timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+
+        if is_early_n_mask.any():
+            early_trips = set(matched_df.loc[is_early_n_mask, "matched_trip_id"].unique())
+            found_trips = set(trip_stops_df["trip_id"].unique()) if not trip_stops_df.empty else set()
+            missing_early = list(early_trips - found_trips)
+            if missing_early:
+                try:
+                    prev_db_path = self._get_active_duckdb(prev_date_str)
+                    if prev_db_path and prev_db_path != db_path:
+                        con_p = duckdb.connect(prev_db_path, read_only=True)
+                        p_Wait = ",".join(["?"] * len(missing_early))
+                        p_stops_df = con_p.execute(
+                            f"""
+                            SELECT st.trip_id, st.stop_sequence, st.stop_id, st.arrival_time, st.departure_time,
+                                   s.stop_name, s.stop_lat, s.stop_lon
+                            FROM stop_times st JOIN stops s ON st.stop_id = s.stop_id
+                            WHERE st.trip_id IN ({p_Wait})
+                            ORDER BY st.trip_id, st.stop_sequence
+                            """,
+                            missing_early,
+                        ).df()
+                        con_p.close()
+                        if not p_stops_df.empty:
+                            trip_stops_df = pd.concat([trip_stops_df, p_stops_df], ignore_index=True)
+                except Exception:
+                    pass
+
         if trip_stops_df.empty:
             logger.warning(f"No matching GTFS stop_times found for {date_str}.")
             return None
@@ -273,7 +309,7 @@ class GoldStopEventReconstructor:
         # Load zbiorkom benchmark forecasts
         zbk_forecasts = self.load_zbk_forecast_delays(date_str, use_raw_bronze=use_raw_bronze)
 
-        # Pre-cache unique HH:MM:SS timetable strings -> UTC epoch timestamps
+        # Pre-cache unique HH:MM:SS timetable strings -> UTC epoch timestamps for date_str (and prev_date_str if needed)
         unique_times = pd.unique(
             np.concatenate(
                 [
@@ -282,13 +318,14 @@ class GoldStopEventReconstructor:
                 ]
             )
         )
-        t_cache = {t: self._parse_hhmmss_to_utc(date_str, t) for t in unique_times}
+        t_caches = {
+            date_str: {t: self._parse_hhmmss_to_utc(date_str, t) for t in unique_times}
+        }
+        if is_early_n_mask.any():
+            t_caches[prev_date_str] = {
+                t: self._parse_hhmmss_to_utc(prev_date_str, t) for t in unique_times
+            }
 
-        st_arr_utc_arr = np.array(
-            [t_cache[t] for t in trip_stops_df["arrival_time"].to_numpy()], dtype=np.int64
-        )
-        st_arr_utc_list = st_arr_utc_arr.tolist()
-        st_dep_utc_list = [t_cache[t] for t in trip_stops_df["departure_time"].tolist()]
         st_seq_list = [int(x) for x in trip_stops_df["stop_sequence"].tolist()]
         st_stop_id_list = [str(x) for x in trip_stops_df["stop_id"].tolist()]
         st_stop_name_list = [str(x) for x in trip_stops_df["stop_name"].tolist()]
@@ -296,19 +333,6 @@ class GoldStopEventReconstructor:
         st_lon_all = trip_stops_df["stop_lon"].to_numpy(dtype=np.float64)
         st_sx_all = (st_lon_all - LON_0_DEG) * METERS_PER_DEG_LON
         st_sy_all = (st_lat_all - LAT_0_DEG) * METERS_PER_DEG_LAT
-
-        # Pre-extract matched trajectory arrays and Warsaw metric projections
-        m_veh_num = matched_df["vehicle_number"].astype(str).to_numpy()
-        m_veh_type_list = [str(x) for x in matched_df["vehicle_type"].tolist()]
-        m_route_id_list = [str(x) for x in matched_df["route_id"].tolist()]
-        m_brigade_list = [str(x) for x in matched_df["brigade"].tolist()]
-        m_lat = matched_df["lat"].to_numpy(dtype=np.float64)
-        m_lon = matched_df["lon"].to_numpy(dtype=np.float64)
-        m_ts = matched_df["gps_timestamp_utc"].to_numpy(dtype=np.int64)
-        m_fx_all = (m_lon - LON_0_DEG) * METERS_PER_DEG_LON
-        m_fy_all = (m_lat - LAT_0_DEG) * METERS_PER_DEG_LAT
-
-        fix_groups = matched_df.groupby("matched_trip_id", sort=False).indices
         stop_groups = trip_stops_df.groupby("trip_id", sort=True).indices
 
         gold_rows: List[Dict[str, Any]] = []
@@ -316,223 +340,252 @@ class GoldStopEventReconstructor:
         dropped_incomplete_cnt = 0
         radius = self.stop_radius
 
-        # Process each trip's scheduled stops using 2D vectorized Euclidean distance matrices
-        for trip_id, s_idx in stop_groups.items():
-            if trip_id not in fix_groups:
+        batches = []
+        if is_early_n_mask.any():
+            batches.append((matched_df[is_early_n_mask].reset_index(drop=True), prev_date_str))
+            batches.append((matched_df[~is_early_n_mask].reset_index(drop=True), date_str))
+        else:
+            batches.append((matched_df, date_str))
+
+        for sub_matched_df, svc_date_str in batches:
+            if sub_matched_df.empty:
                 continue
+            t_cache = t_caches[svc_date_str]
+            st_arr_utc_arr = np.array(
+                [t_cache[t] for t in trip_stops_df["arrival_time"].to_numpy()], dtype=np.int64
+            )
+            st_arr_utc_list = st_arr_utc_arr.tolist()
+            st_dep_utc_list = [t_cache[t] for t in trip_stops_df["departure_time"].tolist()]
 
-            f_idx = fix_groups[trip_id]
-            if len(f_idx) > 1:
-                f_idx = f_idx[np.argsort(m_ts[f_idx], kind="quicksort")]
+            m_veh_num = sub_matched_df["vehicle_number"].astype(str).to_numpy()
+            m_veh_type_list = [str(x) for x in sub_matched_df["vehicle_type"].tolist()]
+            m_route_id_list = [str(x) for x in sub_matched_df["route_id"].tolist()]
+            m_brigade_list = [str(x) for x in sub_matched_df["brigade"].tolist()]
+            m_lat = sub_matched_df["lat"].to_numpy(dtype=np.float64)
+            m_lon = sub_matched_df["lon"].to_numpy(dtype=np.float64)
+            m_ts = sub_matched_df["gps_timestamp_utc"].to_numpy(dtype=np.int64)
+            m_fx_all = (m_lon - LON_0_DEG) * METERS_PER_DEG_LON
+            m_fy_all = (m_lat - LAT_0_DEG) * METERS_PER_DEG_LAT
 
-            # Enforce single physical vehicle per trip instance (select dominant vehicle by fix count)
-            v_nums = m_veh_num[f_idx]
-            first_v = str(v_nums[0])
-            if not np.all(v_nums == first_v):
-                dominant_veh = str(Counter(v_nums).most_common(1)[0][0])
-                f_idx = f_idx[v_nums == dominant_veh]
-                vehicle_num = dominant_veh
-            else:
-                vehicle_num = first_v
+            fix_groups = sub_matched_df.groupby("matched_trip_id", sort=False).indices
 
-            idx0 = int(f_idx[0])
-            vehicle_type = m_veh_type_list[idx0]
-            route_id = m_route_id_list[idx0]
-            brigade = m_brigade_list[idx0]
-
-            fix_times = m_ts[f_idx]
-            fix_times_list = fix_times.tolist()
-            fix_xs = m_fx_all[f_idx]
-            fix_ys = m_fy_all[f_idx]
-            n_fixes = len(fix_times_list)
-            if n_fixes == 0:
-                continue
-            first_fix_valid = fix_times_list[0] > 100_000_000
-
-            s_idx_list = s_idx.tolist()
-            sched_min_seq = st_seq_list[s_idx_list[0]]
-            sched_max_seq = st_seq_list[s_idx_list[-1]]
-            for si in s_idx_list:
-                sq = st_seq_list[si]
-                if sq < sched_min_seq:
-                    sched_min_seq = sq
-                if sq > sched_max_seq:
-                    sched_max_seq = sq
-
-            # Compute full 2D (n_stops x n_fixes) distance matrix and +/- 90 min temporal window
-            s_xs = st_sx_all[s_idx]
-            s_ys = st_sy_all[s_idx]
-            s_arrs = st_arr_utc_arr[s_idx]
-            dists_mat = np.hypot(fix_xs[None, :] - s_xs[:, None], fix_ys[None, :] - s_ys[:, None])
-            if first_fix_valid:
-                time_ok = (s_arrs[:, None] <= 100_000_000) | (
-                    np.abs(fix_times[None, :] - s_arrs[:, None]) <= 5400
-                )
-                masked_dists_mat = np.where(time_ok, dists_mat, 99999.0)
-            else:
-                masked_dists_mat = dists_mat
-
-            row_min_all = masked_dists_mat.min(axis=1).tolist()
-            row_argmin_all = masked_dists_mat.argmin(axis=1).tolist()
-
-            in_rows, in_cols = np.nonzero(masked_dists_mat <= radius)
-            in_by_k: Dict[int, List[int]] = {}
-            if len(in_rows) > 0:
-                for r_k, c_idx in zip(in_rows.tolist(), in_cols.tolist()):
-                    if r_k not in in_by_k:
-                        in_by_k[r_k] = [c_idx]
-                    else:
-                        in_by_k[r_k].append(c_idx)
-
-            trip_rows: List[Dict[str, Any]] = []
-            min_allowed_idx = 0
-
-            for k, si in enumerate(s_idx_list):
-                g_min = row_min_all[k]
-                if g_min > 60.0:
+            # Process each trip's scheduled stops using 2D vectorized Euclidean distance matrices
+            for trip_id, s_idx in stop_groups.items():
+                if trip_id not in fix_groups:
                     continue
-                g_idx = row_argmin_all[k]
-                if g_idx >= min_allowed_idx:
-                    min_dist = g_min
-                    closest_idx_cached = g_idx
+
+                f_idx = fix_groups[trip_id]
+                if len(f_idx) > 1:
+                    f_idx = f_idx[np.argsort(m_ts[f_idx], kind="quicksort")]
+
+                # Enforce single physical vehicle per trip instance (select dominant vehicle by fix count)
+                v_nums = m_veh_num[f_idx]
+                first_v = str(v_nums[0])
+                if not np.all(v_nums == first_v):
+                    dominant_veh = str(Counter(v_nums).most_common(1)[0][0])
+                    f_idx = f_idx[v_nums == dominant_veh]
+                    vehicle_num = dominant_veh
                 else:
-                    sl = masked_dists_mat[k, min_allowed_idx:]
-                    if len(sl) == 0:
-                        continue
-                    min_dist = float(sl.min())
-                    if min_dist > 60.0:
-                        continue
-                    closest_idx_cached = min_allowed_idx + int(sl.argmin())
+                    vehicle_num = first_v
 
-                seq = st_seq_list[si]
-                stop_id = st_stop_id_list[si]
-                stop_name = st_stop_name_list[si]
-                sched_arr_utc = st_arr_utc_list[si]
-                sched_dep_utc = st_dep_utc_list[si]
+                idx0 = int(f_idx[0])
+                vehicle_type = m_veh_type_list[idx0]
+                route_id = m_route_id_list[idx0]
+                brigade = m_brigade_list[idx0]
 
-                if min_dist <= radius:
-                    event_type = "STOPPED"
-                    raw_in = in_by_k[k]
-                    inside_indices = (
-                        [ix for ix in raw_in if ix >= min_allowed_idx]
-                        if raw_in[0] < min_allowed_idx
-                        else raw_in
+                fix_times = m_ts[f_idx]
+                fix_times_list = fix_times.tolist()
+                fix_xs = m_fx_all[f_idx]
+                fix_ys = m_fy_all[f_idx]
+                n_fixes = len(fix_times_list)
+                if n_fixes == 0:
+                    continue
+                first_fix_valid = fix_times_list[0] > 100_000_000
+
+                s_idx_list = s_idx.tolist()
+                sched_min_seq = st_seq_list[s_idx_list[0]]
+                sched_max_seq = st_seq_list[s_idx_list[-1]]
+                for si in s_idx_list:
+                    sq = st_seq_list[si]
+                    if sq < sched_min_seq:
+                        sched_min_seq = sq
+                    if sq > sched_max_seq:
+                        sched_max_seq = sq
+
+                # Compute full 2D (n_stops x n_fixes) distance matrix and +/- 90 min temporal window
+                s_xs = st_sx_all[s_idx]
+                s_ys = st_sy_all[s_idx]
+                s_arrs = st_arr_utc_arr[s_idx]
+                dists_mat = np.hypot(fix_xs[None, :] - s_xs[:, None], fix_ys[None, :] - s_ys[:, None])
+                if first_fix_valid:
+                    time_ok = (s_arrs[:, None] <= 100_000_000) | (
+                        np.abs(fix_times[None, :] - s_arrs[:, None]) <= 5400
                     )
-                    first_in = inside_indices[0]
-                    last_in = first_in
-                    for idx in inside_indices[1:]:
-                        dt_in = float(fix_times_list[idx] - fix_times_list[last_in])
-                        if dt_in <= 180.0 or (idx == last_in + 1 and dt_in <= 1200.0):
-                            last_in = idx
-                        else:
-                            break
-                    min_allowed_idx = last_in
-
-                    dists_k = dists_mat[k]
-                    # Sub-10s arrival interpolation
-                    if first_in > 0:
-                        t_arr = interpolate_stop_boundary_timestamp(
-                            t_outside=float(fix_times_list[first_in - 1]),
-                            d_outside=float(dists_k[first_in - 1]),
-                            t_inside=float(fix_times_list[first_in]),
-                            d_inside=float(dists_k[first_in]),
-                            radius_meters=radius,
-                        )
-                        bracket = fix_times_list[first_in] - fix_times_list[first_in - 1]
-                    else:
-                        t_arr = float(fix_times_list[first_in])
-                        bracket = 10.0
-
-                    # Sub-10s departure interpolation
-                    if last_in < n_fixes - 1:
-                        t_dep = interpolate_stop_boundary_timestamp(
-                            t_outside=float(fix_times_list[last_in + 1]),
-                            d_outside=float(dists_k[last_in + 1]),
-                            t_inside=float(fix_times_list[last_in]),
-                            d_inside=float(dists_k[last_in]),
-                            radius_meters=radius,
-                        )
-                    else:
-                        t_dep = float(fix_times_list[last_in])
-
-                    actual_arr_utc = int(round(t_arr))
-                    actual_dep_utc = int(round(t_dep))
-                    dwell_s = max(0, actual_dep_utc - actual_arr_utc)
-
-                    confidence = "HIGH" if bracket <= 12.0 else ("MEDIUM" if bracket <= 25.0 else "LOW")
-
-                    arr_delay_s = (actual_arr_utc - sched_arr_utc) if sched_arr_utc > 0 else None
-                    dep_delay_s = (actual_dep_utc - sched_dep_utc) if sched_dep_utc > 0 else None
-
+                    masked_dists_mat = np.where(time_ok, dists_mat, 99999.0)
                 else:
-                    event_type = "PASSED"
-                    # Vehicle passed near stop without stopping (radius < min_dist <= 60.0)
-                    min_allowed_idx = closest_idx_cached
-                    actual_arr_utc = fix_times_list[closest_idx_cached]
-                    actual_dep_utc = actual_arr_utc
-                    dwell_s = 0
-                    confidence = "MEDIUM"
-                    arr_delay_s = (actual_arr_utc - sched_arr_utc) if sched_arr_utc > 0 else None
-                    dep_delay_s = (actual_dep_utc - sched_dep_utc) if sched_dep_utc > 0 else None
+                    masked_dists_mat = dists_mat
 
-                # Forecast comparison
-                zbk_val = zbk_forecasts.get((trip_id, seq))
-                zbk_forecast = None
-                if zbk_val is not None:
-                    val_type, val = zbk_val
-                    if val_type == "delay":
-                        zbk_forecast = int(val)
-                    elif val_type == "time" and sched_arr_utc > 0:
-                        zbk_forecast = int(val - sched_arr_utc)
+                row_min_all = masked_dists_mat.min(axis=1).tolist()
+                row_argmin_all = masked_dists_mat.argmin(axis=1).tolist()
 
-                forecast_error = (
-                    (arr_delay_s - zbk_forecast)
-                    if (arr_delay_s is not None and zbk_forecast is not None)
-                    else None
-                )
+                in_rows, in_cols = np.nonzero(masked_dists_mat <= radius)
+                in_by_k: Dict[int, List[int]] = {}
+                if len(in_rows) > 0:
+                    for r_k, c_idx in zip(in_rows.tolist(), in_cols.tolist()):
+                        if r_k not in in_by_k:
+                            in_by_k[r_k] = [c_idx]
+                        else:
+                            in_by_k[r_k].append(c_idx)
 
-                trip_rows.append(
-                    {
-                        "service_date": date_str,
-                        "trip_id": trip_id,
-                        "route_id": route_id,
-                        "brigade": brigade,
-                        "vehicle_number": vehicle_num,
-                        "vehicle_type": vehicle_type,
-                        "stop_sequence": seq,
-                        "stop_id": stop_id,
-                        "stop_name": stop_name,
-                        "scheduled_arrival_utc": sched_arr_utc,
-                        "scheduled_departure_utc": sched_dep_utc,
-                        "actual_arrival_utc": actual_arr_utc,
-                        "actual_departure_utc": actual_dep_utc,
-                        "arrival_delay_seconds": arr_delay_s,
-                        "departure_delay_seconds": dep_delay_s,
-                        "dwell_seconds": dwell_s,
-                        "zbk_forecast_delay_s": zbk_forecast,
-                        "forecast_error_s": forecast_error,
-                        "event_type": event_type,
-                        "confidence": confidence,
-                        "min_distance_to_stop_m": round(min_dist, 2),
-                    }
-                )
+                trip_rows: List[Dict[str, Any]] = []
+                min_allowed_idx = 0
 
-            if not trip_rows:
-                continue
+                for k, si in enumerate(s_idx_list):
+                    g_min = row_min_all[k]
+                    if g_min > 60.0:
+                        continue
+                    g_idx = row_argmin_all[k]
+                    if g_idx >= min_allowed_idx:
+                        min_dist = g_min
+                        closest_idx_cached = g_idx
+                    else:
+                        sl = masked_dists_mat[k, min_allowed_idx:]
+                        if len(sl) == 0:
+                            continue
+                        min_dist = float(sl.min())
+                        if min_dist > 60.0:
+                            continue
+                        closest_idx_cached = min_allowed_idx + int(sl.argmin())
 
-            # Ensure complete or majority-observed trips are kept while dropping tiny fragments
-            if self.require_complete_trips:
-                obs_seqs = {r["stop_sequence"] for r in trip_rows}
-                has_start = sched_min_seq in obs_seqs
-                has_terminal = sched_max_seq in obs_seqs
-                n_sched = len(s_idx_list)
-                has_majority_coverage = (n_sched >= 6) and (len(obs_seqs) >= max(5, int(0.6 * n_sched)))
-                if not ((has_start and has_terminal) or has_majority_coverage):
-                    dropped_incomplete_cnt += 1
+                    seq = st_seq_list[si]
+                    stop_id = st_stop_id_list[si]
+                    stop_name = st_stop_name_list[si]
+                    sched_arr_utc = st_arr_utc_list[si]
+                    sched_dep_utc = st_dep_utc_list[si]
+
+                    if min_dist <= radius:
+                        event_type = "STOPPED"
+                        raw_in = in_by_k[k]
+                        inside_indices = (
+                            [ix for ix in raw_in if ix >= min_allowed_idx]
+                            if raw_in[0] < min_allowed_idx
+                            else raw_in
+                        )
+                        first_in = inside_indices[0]
+                        last_in = first_in
+                        for idx in inside_indices[1:]:
+                            dt_in = float(fix_times_list[idx] - fix_times_list[last_in])
+                            if dt_in <= 180.0 or (idx == last_in + 1 and dt_in <= 1200.0):
+                                last_in = idx
+                            else:
+                                break
+                        min_allowed_idx = last_in
+
+                        dists_k = dists_mat[k]
+                        # Sub-10s arrival interpolation
+                        if first_in > 0:
+                            t_arr = interpolate_stop_boundary_timestamp(
+                                t_outside=float(fix_times_list[first_in - 1]),
+                                d_outside=float(dists_k[first_in - 1]),
+                                t_inside=float(fix_times_list[first_in]),
+                                d_inside=float(dists_k[first_in]),
+                                radius_meters=radius,
+                            )
+                            bracket = fix_times_list[first_in] - fix_times_list[first_in - 1]
+                        else:
+                            t_arr = float(fix_times_list[first_in])
+                            bracket = 10.0
+
+                        # Sub-10s departure interpolation
+                        if last_in < n_fixes - 1:
+                            t_dep = interpolate_stop_boundary_timestamp(
+                                t_outside=float(fix_times_list[last_in + 1]),
+                                d_outside=float(dists_k[last_in + 1]),
+                                t_inside=float(fix_times_list[last_in]),
+                                d_inside=float(dists_k[last_in]),
+                                radius_meters=radius,
+                            )
+                        else:
+                            t_dep = float(fix_times_list[last_in])
+
+                        actual_arr_utc = int(round(t_arr))
+                        actual_dep_utc = int(round(t_dep))
+                        dwell_s = max(0, actual_dep_utc - actual_arr_utc)
+
+                        confidence = "HIGH" if bracket <= 12.0 else ("MEDIUM" if bracket <= 25.0 else "LOW")
+
+                        arr_delay_s = (actual_arr_utc - sched_arr_utc) if sched_arr_utc > 0 else None
+                        dep_delay_s = (actual_dep_utc - sched_dep_utc) if sched_dep_utc > 0 else None
+
+                    else:
+                        event_type = "PASSED"
+                        # Vehicle passed near stop without stopping (radius < min_dist <= 60.0)
+                        min_allowed_idx = closest_idx_cached
+                        actual_arr_utc = fix_times_list[closest_idx_cached]
+                        actual_dep_utc = actual_arr_utc
+                        dwell_s = 0
+                        confidence = "MEDIUM"
+                        arr_delay_s = (actual_arr_utc - sched_arr_utc) if sched_arr_utc > 0 else None
+                        dep_delay_s = (actual_dep_utc - sched_dep_utc) if sched_dep_utc > 0 else None
+
+                    # Forecast comparison
+                    zbk_val = zbk_forecasts.get((trip_id, seq))
+                    zbk_forecast = None
+                    if zbk_val is not None:
+                        val_type, val = zbk_val
+                        if val_type == "delay":
+                            zbk_forecast = int(val)
+                        elif val_type == "time" and sched_arr_utc > 0:
+                            zbk_forecast = int(val - sched_arr_utc)
+
+                    forecast_error = (
+                        (arr_delay_s - zbk_forecast)
+                        if (arr_delay_s is not None and zbk_forecast is not None)
+                        else None
+                    )
+
+                    trip_rows.append(
+                        {
+                            "service_date": svc_date_str,
+                            "trip_id": trip_id,
+                            "route_id": route_id,
+                            "brigade": brigade,
+                            "vehicle_number": vehicle_num,
+                            "vehicle_type": vehicle_type,
+                            "stop_sequence": seq,
+                            "stop_id": stop_id,
+                            "stop_name": stop_name,
+                            "scheduled_arrival_utc": sched_arr_utc,
+                            "scheduled_departure_utc": sched_dep_utc,
+                            "actual_arrival_utc": actual_arr_utc,
+                            "actual_departure_utc": actual_dep_utc,
+                            "arrival_delay_seconds": arr_delay_s,
+                            "departure_delay_seconds": dep_delay_s,
+                            "dwell_seconds": dwell_s,
+                            "zbk_forecast_delay_s": zbk_forecast,
+                            "forecast_error_s": forecast_error,
+                            "event_type": event_type,
+                            "confidence": confidence,
+                            "min_distance_to_stop_m": round(min_dist, 2),
+                        }
+                    )
+
+                if not trip_rows:
                     continue
 
-            retained_trips_cnt += 1
-            gold_rows.extend(trip_rows)
+                # Ensure complete or majority-observed trips are kept while dropping tiny fragments
+                if self.require_complete_trips:
+                    obs_seqs = {r["stop_sequence"] for r in trip_rows}
+                    has_start = sched_min_seq in obs_seqs
+                    has_terminal = sched_max_seq in obs_seqs
+                    n_sched = len(s_idx_list)
+                    has_majority_coverage = (n_sched >= 6) and (len(obs_seqs) >= max(5, int(0.6 * n_sched)))
+                    if not ((has_start and has_terminal) or has_majority_coverage):
+                        dropped_incomplete_cnt += 1
+                        continue
+
+                retained_trips_cnt += 1
+                gold_rows.extend(trip_rows)
 
         if not gold_rows:
             logger.warning(f"No stop events generated for {date_str}.")

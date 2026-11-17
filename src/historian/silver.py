@@ -473,7 +473,10 @@ class SilverTrajectoryProcessor:
             # Build in-memory lookup map: (route_id, brigade) -> (t_ids, t_starts, t_ends)
             raw_trip_map: Dict[tuple, list] = {}
             for r in trip_spans[["route_id", "brigade", "trip_id", "start_sec", "end_sec"]].itertuples(index=False):
-                key = (str(r.route_id), str(r.brigade))
+                r_key_str = str(r.route_id)
+                if r_key_str.upper().startswith("N"):
+                    r_key_str = r_key_str.upper()
+                key = (r_key_str, str(r.brigade))
                 if key not in raw_trip_map:
                     raw_trip_map[key] = []
                 raw_trip_map[key].append((r.trip_id, int(r.start_sec), int(r.end_sec)))
@@ -490,8 +493,114 @@ class SilverTrajectoryProcessor:
             matched_arr = np.full(len(df), None, dtype=object)
             INF = 10**9
 
+            # Identify early-morning N-line fixes (00:00-11:59 local on date_str), which belong to prev_date_str's night schedule
+            route_upper_s = df["route_id"].astype(str).str.upper()
+            is_n_mask = route_upper_s.str.startswith("N").to_numpy()
+            local_date_s = df["gps_time_str"].astype(str).str.slice(0, 10)
+            local_hour_s = pd.to_numeric(df["gps_time_str"].astype(str).str.slice(11, 13), errors="coerce").fillna(0).astype(int)
+            is_early_n_mask = is_n_mask & (local_date_s == date_str).to_numpy() & (local_hour_s < 12).to_numpy()
+
+            # Load prev_date_str trip map if there are early-morning N-line fixes
+            prev_trip_map_np = trip_map_np
+            if np.any(is_early_n_mask):
+                prev_date_str = (datetime.datetime.strptime(date_str, "%Y-%m-%d") - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+                prev_db_path = self.gtfs_versioner.get_active_duckdb(prev_date_str)
+                if prev_db_path and Path(prev_db_path).exists():
+                    try:
+                        con_p = duckdb.connect(str(prev_db_path), read_only=True)
+                        p_tables = set(t[0] for t in con_p.execute("SHOW TABLES").fetchall())
+                        p_compact = prev_date_str.replace("-", "")
+                        p_dow = datetime.datetime.strptime(prev_date_str, "%Y-%m-%d").strftime("%A").lower()
+                        p_active = ""
+                        if "calendar_dates" in p_tables and "calendar" in p_tables:
+                            p_active = f"""
+                                WITH active_services AS (
+                                    SELECT service_id FROM calendar
+                                    WHERE {p_dow} = 1 AND start_date <= '{p_compact}' AND end_date >= '{p_compact}'
+                                      AND service_id NOT IN (SELECT service_id FROM calendar_dates WHERE date = '{p_compact}' AND exception_type = 2)
+                                    UNION
+                                    SELECT service_id FROM calendar_dates WHERE date = '{p_compact}' AND exception_type = 1
+                                )
+                            """
+                        elif "calendar_dates" in p_tables:
+                            p_active = f"""
+                                WITH active_services AS (
+                                    SELECT DISTINCT service_id FROM calendar_dates WHERE date = '{p_compact}' AND exception_type = 1
+                                )
+                            """
+                        if p_active:
+                            p_spans = con_p.execute(f"""
+                                {p_active}
+                                SELECT UPPER(t.route_id) AS route_id, t.brigade, t.trip_id,
+                                       MIN(st.departure_time) AS trip_start, MAX(st.arrival_time) AS trip_end
+                                FROM trips t
+                                JOIN stop_times st ON t.trip_id = st.trip_id
+                                JOIN active_services act ON t.service_id = act.service_id
+                                WHERE t.brigade IS NOT NULL AND UPPER(t.route_id) LIKE 'N%'
+                                GROUP BY t.trip_id, t.route_id, t.brigade
+                                ORDER BY trip_start, t.trip_id
+                            """).df()
+                        else:
+                            p_spans = pd.DataFrame()
+                        con_p.close()
+                        if not p_spans.empty:
+                            p_spans["start_sec"] = [time_to_seconds(x) for x in p_spans["trip_start"]]
+                            p_spans["end_sec"] = [time_to_seconds(x) for x in p_spans["trip_end"]]
+                            p_raw: Dict[tuple, list] = {}
+                            for r in p_spans[["route_id", "brigade", "trip_id", "start_sec", "end_sec"]].itertuples(index=False):
+                                k_p = (str(r.route_id).upper(), str(r.brigade))
+                                p_raw.setdefault(k_p, []).append((r.trip_id, int(r.start_sec), int(r.end_sec)))
+                            prev_trip_map_np = {
+                                k_p: (
+                                    np.array([x[0] for x in v_p], dtype=object),
+                                    np.array([x[1] for x in v_p], dtype=np.int64),
+                                    np.array([x[2] for x in v_p], dtype=np.int64),
+                                )
+                                for k_p, v_p in p_raw.items()
+                            }
+                    except Exception:
+                        prev_trip_map_np = trip_map_np
+
             for (r_id, brig), idx_arr in df.groupby(["route_id", "brigade"], sort=False).indices.items():
-                key = (str(r_id), str(brig))
+                r_str = str(r_id)
+                is_n_route = r_str.upper().startswith("N")
+                key = (r_str.upper() if is_n_route else r_str, str(brig))
+
+                if is_n_route:
+                    # Partition N-line fixes into early-morning (prev_date_str 24:00+ trips) vs evening/post-midnight (date_str trips)
+                    sub_early = is_early_n_mask[idx_arr]
+                    for mask_flag, active_map in [(True, prev_trip_map_np), (False, trip_map_np)]:
+                        sub_idx = idx_arr[sub_early] if mask_flag else idx_arr[~sub_early]
+                        if len(sub_idx) == 0 or key not in active_map:
+                            continue
+                        t_ids, t_starts, t_ends = active_map[key]
+                        secs = sec_of_day_arr[sub_idx]
+                        if mask_flag:
+                            # Early-morning on date_str is >24:00 (+86400s) relative to prev_date_str
+                            s_eval = (secs + 86400)[:, None]
+                        else:
+                            # Evening on date_str uses secs; post-midnight on next_date_str (<12h) uses secs + 86400
+                            is_post_mid = secs < 43200
+                            s_eval = np.where(is_post_mid, secs + 86400, secs)[:, None]
+                        st = t_starts[None, :]
+                        en = t_ends[None, :]
+                        in_win = (s_eval >= (st - 900)) & (s_eval <= (en + 2700))
+                        dist = np.where(
+                            ~in_win,
+                            INF,
+                            np.where(
+                                s_eval < st,
+                                (st - s_eval) + 900,
+                                np.where(s_eval <= en, 0, s_eval - en),
+                            ),
+                        )
+                        min_dist = dist.min(axis=1)
+                        best_k = dist.argmin(axis=1)
+                        valid = min_dist < INF
+                        if np.any(valid):
+                            matched_arr[sub_idx[valid]] = t_ids[best_k[valid]]
+                    continue
+
                 if key not in trip_map_np:
                     continue
                 t_ids, t_starts, t_ends = trip_map_np[key]

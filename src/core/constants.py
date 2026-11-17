@@ -52,6 +52,7 @@ TRANSIT_COHORTS: List[str] = [
     "urban_tram",
     "urban_bus",
     "suburban_bus",
+    "night_bus",
 ]
 
 # Official IMGW-PIB Weather Station IDs

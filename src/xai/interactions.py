@@ -82,6 +82,7 @@ class InteractionQuantifier:
         features: Optional[List[str]] = None,
         max_samples: int = 500,
         random_state: int = 42,
+        coalesce_precipitation: bool = True,
     ) -> Tuple[np.ndarray, List[str]]:
         """
         Compute mean absolute pairwise SHAP interaction matrix.
@@ -94,6 +95,9 @@ class InteractionQuantifier:
             Subset of features to analyze.
         max_samples : int
             Number of evaluation samples.
+        coalesce_precipitation : bool
+            If True (default), coalesces collinear lagged precipitation features
+            (`precip_lag_1h`, `precip_3h_cumulative`) into `precipitation_mm`.
 
         Returns
         -------
@@ -113,7 +117,31 @@ class InteractionQuantifier:
 
         try:
             # 3D tensor of shape (N, M, M)
-            interaction_tensor = self.explainer.shap_interaction_values(X_clean)
+            interaction_tensor = np.asarray(
+                self.explainer.shap_interaction_values(X_clean), dtype=float
+            )
+            lag_cols = [
+                c
+                for c in ("precip_lag_1h", "precip_3h_cumulative", "freezing_rain_flag")
+                if c in active_features
+            ]
+            if (
+                coalesce_precipitation
+                and "precipitation_mm" in active_features
+                and lag_cols
+            ):
+                p_idx = active_features.index("precipitation_mm")
+                lag_indices = [active_features.index(c) for c in lag_cols]
+                for l_idx in lag_indices:
+                    interaction_tensor[:, p_idx, :] += interaction_tensor[:, l_idx, :]
+                for l_idx in lag_indices:
+                    interaction_tensor[:, :, p_idx] += interaction_tensor[:, :, l_idx]
+                keep_mask = [
+                    i for i, c in enumerate(active_features) if c not in lag_cols
+                ]
+                interaction_tensor = interaction_tensor[:, keep_mask, :][:, :, keep_mask]
+                active_features = [active_features[i] for i in keep_mask]
+
             # Mean absolute interaction across all observations
             mean_int_matrix = np.mean(np.abs(interaction_tensor), axis=0)
             return mean_int_matrix, active_features
