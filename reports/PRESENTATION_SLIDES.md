@@ -29,22 +29,22 @@
   │ (dane.um.warszawa.pl bus & tram)          │ (api.zbiorkom.live baseline)
   ▼                                           ▼
 [Bronze Daily Parquet Store]               [Raw Hive Parquet Partitions]
-  │ (201.4M GPS fixes across 20 days)         │
+  │ (307.7M GPS fixes across 31 days)         │
   ▼                                           │
 [Silver Kinematic Trajectories]               │
-  │ (174.4M GPS fixes, DST-safe, <=300s age)  │
+  │ (266.8M GPS fixes, DST-safe, <=300s age)  │
   ▼                                           │
 [Gold Reconstructed Stop Events] ─────────────┘
-  │ (13.94M arrival/departure events across 542,406 trips)
+  │ (21.84M arrival/departure events across 844,481 trips)
   ▼
 [Embedded Zero-Lock DuckDB Equi-Join Streaming Fusion]
-   ├── IMGW-PIB Synoptic Weather (Warszawa-Okęcie WMO 12375, 1,539 hrs, 1h/3h lags)
-   ├── Citywide OSM Road Network (10,081 links, 4,179 signals, 99.52% match)
-   ├── Polish School & Holiday Calendar (Mazowieckie academic schedule)
+   ├── IMGW-PIB & Open-Meteo Weather (Warszawa-Okęcie WMO 12375, 1,803 hrs, 1h/3h lags)
+   ├── Citywide OSM Road Network (10,081 links, 4,179 signals)
+   ├── Polish School & Holiday Calendar (All Saints' Day & Independence Day)
    └── Metro M1/M2 Station Buffers & Transfer Hub Centrality
   ▼
 [Full-Dataset & Multi-Dimensional Stratified IPS Weighting]
-   └── 11.80M adjacent stop-to-stop observations (100% range-invariant features)
+   └── 18.33M adjacent stop-to-stop observations (100% range-invariant features)
   ▼
 [Purged Temporal Block Validation (30m Embargo + Winsorization + Huber Loss)]
    ├── Econometric TWFE Baseline (Weighted Least Squares + Route-Clustered CRVE)
@@ -56,29 +56,29 @@
 
 ## Slide 3: Telemetry & Feature Engineering Scale
 
-- **Observed Ground-Truth Tier (Track B Historian, Oct 18 – Nov 6, 2026 — 20 Days)**:
-  - **Bronze Daily Parquet**: **201,368,817 raw GPS fixes** unpacked on the remote server into fast daily Parquet partitions.
-  - **Silver Trajectories**: **174,417,823 GPS fixes** deduplicated, DST-fold resolved, stale fixes filtered ($\le 300\text{s}$), with vectorized kinematic velocity & acceleration (**10.2× speedup**).
-  - **Gold Stop Events**: **13,940,036 reconstructed stop arrival/departure events** (`13,026,746` `STOPPED`) across **542,406 trips** with sub-10s linear interpolation, single-vehicle trip enforcement, **90.7% retention of severely delayed trips ($>600\text{s}$)**, and 100% active calendar compliance.
-- **Multi-Source Spatiotemporal Feature Mart (`feature_mart_observed.parquet`, 11,796,973 rows)**:
+- **Observed Ground-Truth Tier (Track B Historian, Oct 18 – Nov 17, 2026 — 31 Days)**:
+  - **Bronze Daily Parquet**: **307,732,570 raw GPS fixes** unpacked into fast daily Parquet partitions.
+  - **Silver Trajectories**: **266,782,910 GPS fixes** deduplicated, DST-fold resolved, stale fixes filtered ($\le 300\text{s}$), overnight `N`-line trips matched, with vectorized kinematic velocity & acceleration (**10.2× speedup**).
+  - **Gold Stop Events**: **21,840,401 reconstructed stop arrival/departure events** (`20,260,739` `STOPPED`) across **844,481 service-dated trips** with sub-10s linear interpolation, single-vehicle trip enforcement, and 100% active calendar compliance.
+- **Multi-Source Spatiotemporal Feature Mart (`feature_mart_observed.parquet`, 18,329,075 rows)**:
   - Operational: `prev_stop_delay`, `prev2_stop_delay`, date-partitioned deterministic `headway_deviation`, `trip_progress`.
-  - Infrastructure (**99.52% exact OSM corridor match**): `lane_capacity`, `signalized_intersection_count`, `actual_path_length_meters`, `tortuosity_ratio`, `is_dedicated_right_of_way`.
+  - Infrastructure: `lane_capacity`, `signalized_intersection_count`, `actual_path_length_meters`, `tortuosity_ratio`, `is_dedicated_right_of_way`.
   - Transfer Hubs: `interchange_line_count`, `is_metro_proximity` (300m buffer to 39 M1/M2 stations).
-  - Decomposed Weather (`Warszawa-Okęcie WMO 12375`): `precipitation_mm`, `is_raining`, `rain_intensity_category`, `precip_lag_1h`, `precip_3h_cumulative`, `temperature_c`.
-- **Multi-Month Scalability**: DuckDB hash-equi joins (**11.80M rows fused in 39.7s**), memory downcasting (`downcast_dataframe`), and 100% bit-exact historical feature invariance under date-range expansion.
+  - Decomposed Weather (`Warszawa-Okęcie WMO 12375`): `precipitation_mm`, `precip_lag_1h`, `precip_3h_cumulative`, `freezing_rain_flag`, `temperature_c`, `wind_speed_ms`.
+- **Multi-Month Scalability**: DuckDB hash-equi joins (**18.33M rows fused in 89.4s**), memory downcasting (`downcast_dataframe`), and 100% bit-exact historical feature invariance under date-range expansion.
 
 ---
 
 ## Slide 4: Validation Strategy: Zero Data Leakage & Debiasing
 
 ### 1. Full-Dataset & Multi-Dimensional Stratified IPS Weighting
-- **Full-Scale Evaluation**: Evaluated across all **11,796,973** fused records (`Train = 7,040,134`, `Val = 2,272,547`, `Test = 2,293,756`), alongside 12-cell orthogonal stratified sampling ($\text{Weather} \times \text{ROW} \times \text{Peak}$).
+- **Full-Scale Evaluation**: Evaluated across all **18,329,075** fused records (`Train = 10,952,760`, `Val = 3,591,634`, `Test = 3,630,673`), alongside 12-cell orthogonal stratified sampling ($\text{Weather} \times \text{ROW} \times \text{Peak}$).
 - **Normalized Inverse Probability of Sampling (IPS) Weights**:
   $$w_i = \frac{N_{\text{pop}, k} / N_{\text{pop}, \text{total}}}{N_{\text{sample}, k} / N_{\text{sample}, \text{total}}}$$
   Applied in Weighted Least Squares (WLS) TWFE regression and gradient boosting.
 
 ### 2. Boundary-Scoped Purged Temporal Block Splitting
-- **Trip Boundary Purging**: Active vehicle trips crossing split boundaries within $\pm 4\text{h}$ (`Train–Val = 2,379`, `Val–Test = 2,425`) are completely dropped without discarding recurring weekday `trip_id`s on other service dates.
+- **Trip Boundary Purging**: Active vehicle trips crossing split boundaries within $\pm 4\text{h}$ (`Train–Val = 2,238`, `Val–Test = 970`) are completely dropped without discarding recurring weekday `trip_id`s on other service dates.
 - **Embargo Buffering**: 30-minute blackout window between train, validation, and test sets.
 - **In-Fold Winsorization & Huber Loss**: Features and training targets winsorized strictly on training folds; Huber loss ($\delta=60.0\text{s}$) prevents quadratic penalty blowups on extreme delay shocks.
 
@@ -86,30 +86,30 @@
 
 ## Slide 5: Model Benchmark Performance
 
-### Hold-Out Test Results ($N_{\text{test}}=2{,}293{,}756$ Full Dataset, Target: $\Delta t_{\text{run}}$, Cleaned Layovers)
+### Hold-Out Test Results ($N_{\text{test}}=3{,}630{,}673$ Full Dataset, Target: $\Delta t_{\text{run}}$, Cleaned Layovers)
 
 | Transit Cohort | Model Architecture | Test MAE | Test RMSE | Median AE | WAPE | Test $R^2$ | Dry MAE | Rain MAE | Peak MAE | Off-Peak MAE |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Pooled** *(All, $2.29\text{M}$)* | **TWFE Panel (WLS)** | 27.65s | 41.91s | 19.00s | 99.51% | +0.0266 | 27.77s | 24.36s | 31.05s | 25.70s |
-| | **LightGBM (Huber)** | **25.35s** | **39.55s** | **16.67s** | **91.25%** | **+0.1329** | **25.47s** | **22.27s** | **28.61s** | **23.49s** |
-| | **CatBoost (Huber)** | 26.06s | 40.42s | 17.23s | 93.81% | +0.0945 | 26.19s | 22.78s | 29.44s | 24.13s |
-| **Urban Tram** *($599\text{k}$)* | **TWFE Panel (WLS)** | 24.54s | 34.76s | 17.00s | 98.82% | +0.0232 | 24.56s | 23.86s | 25.11s | 24.20s |
-| | **LightGBM (Huber)** | **18.59s** | **27.43s** | **12.65s** | **74.86%** | **+0.3918** | **18.62s** | **17.78s** | **19.29s** | **18.17s** |
-| | **CatBoost (Huber)** | 20.51s | 29.58s | 14.27s | 82.59% | +0.2927 | 20.53s | 19.74s | 21.12s | 20.14s |
-| **Urban Bus** *($1.53\text{M}$)* | **TWFE Panel (WLS)** | 28.76s | 44.25s | 19.52s | 99.53% | +0.0282 | 28.94s | 24.33s | 33.54s | 26.08s |
-| | **LightGBM (Huber)** | **26.39s** | **41.79s** | **17.04s** | **91.33%** | **+0.1332** | **26.56s** | **22.25s** | **30.92s** | **23.85s** |
-| | **CatBoost (Huber)** | 27.06s | 42.71s | 17.41s | 93.64% | +0.0949 | 27.24s | 22.69s | 31.72s | 24.44s |
-| **Suburban Bus** *($165\text{k}$)* | **TWFE Panel (WLS)** | 28.08s | 42.96s | 20.12s | 98.45% | +0.0346 | 28.18s | 25.12s | 31.41s | 26.18s |
-| | **LightGBM (Huber)** | **23.88s** | **38.28s** | **16.73s** | **83.74%** | **+0.2331** | **23.97s** | **21.40s** | **26.92s** | **22.15s** |
-| | **CatBoost (Huber)** | 25.35s | 40.08s | 17.90s | 88.87% | +0.1593 | 25.45s | 22.63s | 28.48s | 23.56s |
-| **Night Bus** *($38\text{k}$)* | **TWFE Panel (WLS)** | 26.00s | 34.70s | 21.44s | 100.13% | +0.0161 | 26.00s | 26.12s | — | 26.00s |
-| | **LightGBM (Huber)** | **21.30s** | **29.30s** | **17.23s** | **82.04%** | **+0.2986** | **21.30s** | **25.77s** | — | **21.30s** |
-| | **CatBoost (Huber)** | 23.11s | 31.42s | 18.74s | 88.99% | +0.1934 | 23.11s | 27.38s | — | 23.11s |
+| **Pooled** *(All, $3.63\text{M}$)* | **TWFE Panel (WLS)** | 26.20s | 38.40s | 18.60s | 100.04% | +0.0109 | 26.14s | 26.60s | 28.18s | 25.07s |
+| | **LightGBM (Huber)** | **23.94s** | **35.93s** | **16.34s** | **91.38%** | **+0.1342** | **23.87s** | **24.32s** | **25.82s** | **22.85s** |
+| | **CatBoost (Huber)** | 24.61s | 36.73s | 16.81s | 93.94% | +0.0949 | 24.54s | 24.99s | 26.57s | 23.48s |
+| **Urban Tram** *($925\text{k}$)* | **TWFE Panel (WLS)** | 24.40s | 34.52s | 16.90s | 98.79% | +0.0230 | 24.35s | 24.72s | 24.69s | 24.22s |
+| | **LightGBM (Huber)** | **18.48s** | **27.17s** | **12.65s** | **74.79%** | **+0.3945** | **18.41s** | **18.83s** | **18.83s** | **18.25s** |
+| | **CatBoost (Huber)** | 20.20s | 29.06s | 14.13s | 81.77% | +0.3077 | 20.13s | 20.58s | 20.58s | 19.96s |
+| **Urban Bus** *($2.38\text{M}$)* | **TWFE Panel (WLS)** | 26.76s | 39.75s | 18.77s | 100.22% | +0.0079 | 26.68s | 27.22s | 29.48s | 25.18s |
+| | **LightGBM (Huber)** | **24.46s** | **37.20s** | **16.39s** | **91.61%** | **+0.1309** | **24.38s** | **24.91s** | **27.10s** | **22.93s** |
+| | **CatBoost (Huber)** | 25.06s | 38.04s | 16.69s | 93.86% | +0.0913 | 24.98s | 25.52s | 27.76s | 23.50s |
+| **Suburban Bus** *($256\text{k}$)* | **TWFE Panel (WLS)** | 26.59s | 39.03s | 19.74s | 99.19% | +0.0169 | 26.54s | 26.89s | 28.75s | 25.37s |
+| | **LightGBM (Huber)** | **22.52s** | **34.38s** | **16.36s** | **83.98%** | **+0.2371** | **22.46s** | **22.82s** | **24.41s** | **21.45s** |
+| | **CatBoost (Huber)** | 24.00s | 36.12s | 17.61s | 89.52% | +0.1584 | 23.95s | 24.29s | 26.03s | 22.85s |
+| **Night Bus** *($64\text{k}$)* | **TWFE Panel (WLS)** | 26.44s | 35.28s | 21.68s | 100.62% | +0.0179 | 26.48s | 26.29s | — | 26.44s |
+| | **LightGBM (Huber)** | **21.55s** | **29.54s** | **17.38s** | **82.02%** | **+0.3116** | **21.56s** | **21.52s** | — | **21.55s** |
+| | **CatBoost (Huber)** | 23.42s | 31.74s | 18.96s | 89.14% | +0.2051 | 23.42s | 23.41s | — | 23.42s |
 
 ### Key Empirical Findings:
-1. **Non-Linear Boost over Linear TWFE**: On first-differenced link running delay ($\Delta t_{\text{run}}$), LightGBM increases out-of-sample $R^2$ by **4.7x to 16.9x** over TWFE ($+0.1329$ vs $+0.0266$ pooled; $+0.3918$ on Urban Trams; $+0.2331$ on Suburban Buses).
-2. **Infrastructure Isolation Advantage**: Urban trams on dedicated tracks achieve the lowest errors (**LightGBM MAE = 18.59s**, **MedAE = 12.65s**, **WAPE = 74.86%**, **$R^2 = +0.3918$**)—confirming physical segregation insulates transit from traffic volatility.
-3. **Diurnal Peak Disparity**: Rush hour increases Urban Bus MAE by **+7.07s/stop** (`23.85s` $\to$ `30.92s`) and Suburban Bus MAE by **+4.77s/stop** (`22.15s` $\to$ `26.92s`) vs only **+1.12s/stop** on segregated Urban Trams (`18.17s` $\to$ `19.29s`).
+1. **Non-Linear Boost over Linear TWFE**: On first-differenced link running delay ($\Delta t_{\text{run}}$), LightGBM increases out-of-sample $R^2$ by **12.3x to 17.4x** over TWFE ($+0.1342$ vs $+0.0109$ pooled; $+0.3945$ on Urban Trams; $+0.3116$ on Night Buses; $+0.2371$ on Suburban Buses).
+2. **Infrastructure Isolation Advantage**: Urban trams on dedicated tracks achieve the lowest errors (**LightGBM MAE = 18.48s**, **MedAE = 12.65s**, **WAPE = 74.79%**, **$R^2 = +0.3945$**)—confirming physical segregation insulates transit from traffic volatility.
+3. **Diurnal Peak & Rain Disparity**: Rush hour increases Urban Bus MAE by **+4.17s/stop** (`22.93s` $\to$ `27.10s`) and Suburban Bus MAE by **+2.96s/stop** (`21.45s` $\to$ `24.41s`) vs only **+0.58s/stop** on segregated Urban Trams (`18.25s` $\to$ `18.83s`), while rainy conditions consistently elevate daytime link errors (`24.32s` Rain vs `23.87s` Dry pooled).
 
 ---
 
@@ -117,31 +117,31 @@
 
 ### Model Specification
 $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is} + \beta_2 \text{Lanes}_{is} + \beta_3 \text{Length}_{is} + \beta_4 \text{Progress}_{ist} + \epsilon_{ist}$$
-- Estimated via **Weighted Least Squares (WLS)** with iterative multi-way fixed-effects demeaning (`route_id` $\times$ `hour_of_day`, $N = 7{,}040{,}134$ training rows) and route-clustered CRVE standard errors.
+- Estimated via **Weighted Least Squares (WLS)** with iterative multi-way fixed-effects demeaning (`route_id` $\times$ `hour_of_day`, $N = 10{,}952{,}760$ training rows) and route-clustered CRVE standard errors.
 - **Variance Decomposition**:
-  - Pooled TWFE: Overall $R^2 = 0.0280$, Within-$R^2 = 0.0092$ (Hold-out Test $R^2 = 0.0266$).
-  - Suburban Bus TWFE: Overall $R^2 = 0.0360$, Within-$R^2 = 0.0157$ (Hold-out Test $R^2 = 0.0346$).
-- **Non-Linear Advantage of Tree Boosters**: Linear TWFE assumes additive shocks across heterogeneous road links. Gradient boosting captures non-linear signal, tortuosity, and upstream recovery thresholds, reaching $R^2 = 0.3918$ on trams and $0.2331$ on suburban buses.
+  - Pooled TWFE: Overall $R^2 = 0.0252$, Within-$R^2 = 0.0089$ (Hold-out Test $R^2 = 0.0109$).
+  - Suburban Bus TWFE: Overall $R^2 = 0.0340$, Within-$R^2 = 0.0153$ (Hold-out Test $R^2 = 0.0169$).
+- **Non-Linear Advantage of Tree Boosters**: Linear TWFE assumes additive shocks across heterogeneous road links. Gradient boosting captures non-linear signal, tortuosity, and upstream recovery thresholds, reaching $R^2 = 0.3945$ on trams, $0.3116$ on night buses, and $0.2371$ on suburban buses.
 
 ---
 
 ## Slide 7: Global & Cohort-Stratified Delay Attribution (TreeSHAP)
 
-### Decomposing Delay Drivers Across Pooled & Modal Cohorts ($\max |\Delta| \le 3.3 \times 10^{-13}\text{s}$)
+### Decomposing Delay Drivers Across Pooled & Modal Cohorts ($\max |\Delta| \le 2.6 \times 10^{-13}\text{s}$)
 
-| Policy Domain Group | Pooled ($+5.16\text{s}$) | Urban Tram ($+2.94\text{s}$) | Urban Bus ($+6.83\text{s}$) | Suburban Bus ($+6.63\text{s}$) | Night Bus ($+2.56\text{s}$) |
+| Policy Domain Group | Pooled ($+5.11\text{s}$) | Urban Tram ($+2.88\text{s}$) | Urban Bus ($+6.55\text{s}$) | Suburban Bus ($+6.45\text{s}$) | Night Bus ($+3.14\text{s}$) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Infrastructure Geometry** | **21.4%** | **31.4%** | **25.6%** | **32.6%** | **41.2%** |
-| **Infrastructure Bottlenecks** | **17.6%** | **18.5%** | **17.3%** | **22.2%** | **16.3%** |
-| **Operational Delay Propagation** | **16.1%** | **17.3%** | **13.7%** | **11.1%** | **9.8%** |
-| **Operational Dispatch Regularity** | **10.9%** | **13.1%** | **9.7%** | 3.8% | **8.7%** |
-| **Meteorological Conditions** | **10.3%** | 4.3% | **16.3%** | 6.8% | **8.6%** |
-| **Operational Schedule Profile** | 6.7% | 6.2% | 7.6% | **8.8%** | **9.2%** |
-| **Temporal Congestion Peaks** | 6.4% | 2.8% | 7.6% | **8.9%** | 3.0% |
+| **Infrastructure Geometry** | **21.9%** | **29.5%** | **26.4%** | **27.3%** | **40.6%** |
+| **Infrastructure Bottlenecks** | **15.9%** | **17.8%** | **16.8%** | **22.8%** | **17.4%** |
+| **Operational Delay Propagation** | **15.4%** | **16.0%** | **13.7%** | **13.5%** | **12.7%** |
+| **Operational Dispatch Regularity** | **12.3%** | **14.3%** | **11.8%** | 3.7% | **7.2%** |
+| **Meteorological Conditions** | **11.7%** | 7.4% | **14.7%** | **9.3%** | 5.9% |
+| **Operational Schedule Profile** | 6.6% | 5.8% | 7.0% | **8.8%** | **9.3%** |
+| **Temporal Congestion Peaks** | 4.3% | 3.6% | 4.7% | **7.6%** | 1.7% |
 
-- **Urban Tram**: Driven by rail dispatch & upstream propagation (`prev_stop_delay` `17.3%`, `headway_deviation` `13.1%`), insulated from weather (`4.3%`) & peak congestion (`2.8%`).
-- **Urban vs. Suburban Bus**: Urban buses are highly weather-sensitive (`16.3%`); suburban buses are dominated by arterial signals (`16.4%` #1 feature) and commuter peak hours (`8.9%`).
-- **Night Bus (`N01–N95`)**: Free of rush-hour congestion, route geometry (`41.2%`), schedule pacing (`prev_stop_delay` `9.8%`, `trip_progress` `9.2%`), and *Dworzec Centralny* pulse synchronization (`8.7%`) govern link running times.
+- **Urban Tram**: Driven by rail dispatch & upstream propagation (`prev_stop_delay` `16.0%`, `headway_deviation` `14.3%`), insulated from peak congestion (`3.6%`).
+- **Urban vs. Suburban Bus**: Urban buses show strong weather sensitivity (`14.7%`, late-autumn `temperature_c` `10.6%`) and headway bunching (`11.8%`); suburban buses are dominated by arterial signals (`16.6%` #1 feature) and commuter peak hours (`7.6%`).
+- **Night Bus (`N01–N95`)**: Free of rush-hour congestion, route geometry (`40.6%`), schedule pacing (`prev_stop_delay` `12.7%`, `trip_progress` `9.3%`), and *Dworzec Centralny* / Metro hub synchronization (`7.2%` headway + `9.9%` interchange/metro) govern link running times.
 
 *Exhibit*: `reports/figures/xai/shap_beeswarm_summary.png`, `reports/figures/xai/shap_group_comparison_by_cohort.png`, `reports/figures/xai/shap_beeswarm_{urban_tram,urban_bus,suburban_bus,night_bus}.png`
 
@@ -166,9 +166,9 @@ $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is
 ### Does Dedicated Infrastructure Protect Against Operational Shocks?
 - **Pairwise SHAP Interaction Matrix**: $\Phi_{i, j}(x)$ exported to `reports/tables/xai/shap_interaction_matrix.csv`.
 - **Empirical Buffering Metrics**:
-  - **Upstream Delay (`prev_stop_delay`)**: Dedicated ROW mitigates **3.26s per stop link (46.7% reduction)** of delay escalation under upstream congestion shocks.
-  - **Signalized Intersections (`signalized_intersection_count`)**: Dedicated ROW saves **1.50s/link (12.6% reduction)** across high-signal corridors.
-  - **Segment Distance (`segment_length_meters`)**: Dedicated ROW saves **0.73s/link (8.4% reduction)** on long inter-stop segments.
+  - **Upstream Delay (`prev_stop_delay`)**: Dedicated ROW mitigates **2.33s per stop link (192.7% reduction)** of delay escalation under upstream congestion shocks, turning mixed-traffic delay escalation into net link recovery.
+  - **Precipitation Shocks (`precipitation_mm`)**: Dedicated ROW saves **1.96s/link (52.3% reduction)** during wet-weather operations.
+  - **Segment Distance & Signals (`segment_length_meters`, `signalized_intersection_count`)**: Dedicated ROW saves **1.93s/link (49.5% reduction)** on long segments and **1.88s/link (21.4% reduction)** across high-signal corridors.
 
 *Exhibit*: `reports/figures/xai/interaction_headway_deviation_vs_dedicated_row.png`
 
@@ -176,17 +176,17 @@ $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is
 
 ## Slide 10: Actionable Counterfactual Remedies (DiCE)
 
-### Operational Remedies for Delayed Vehicles (50 Severe Incident Case Studies, Mean Delay 529.0s)
+### Operational Remedies for Delayed Vehicles (50 Severe Incident Case Studies, Mean Delay 462.4s)
 
 | Operational Remedy | Mean Delay Reduction | On-Time Restoration Rate ($\le 120$s) |
 | :--- | :--- | :--- |
-| **Dedicated ROW Upgrade ($ROW \to 1$)** | **+0.72s / stop link** saved | **0.0%** (single link cannot erase 8.8 min of prior delay) |
-| **Dynamic Headway Regularization** | **+0.38s / stop link** saved | **0.0%** (prevents bunching escalation per stop) |
-| **Transit Signal Priority ($TSP$)** | **+3.45s / stop link** saved | **0.0%** (cumulative corridor savings ~86s per 25-stop trip) |
-| **Upstream Delay Absorption (Turnaround Recovery)** | **+331.00s / incident** saved | **30.0%** (absorbs accumulated backlog at turnaround/hubs) |
-| **Joint Multimodal Remedy** | **+337.97s / incident** saved | **30.0%** (highest recovery + downstream link resilience) |
+| **Dedicated ROW Upgrade ($ROW \to 1$)** | **+0.88s / stop link** saved | **0.0%** (single link cannot erase 7.7 min of prior delay) |
+| **Dynamic Headway Regularization** | **+0.94s / stop link** saved | **0.0%** (prevents bunching escalation per stop) |
+| **Transit Signal Priority ($TSP$)** | **+2.13s / stop link** saved | **0.0%** (cumulative corridor savings ~53s per 25-stop trip) |
+| **Upstream Delay Absorption (Turnaround Recovery)** | **+295.12s / incident** saved | **56.0%** (absorbs accumulated backlog at turnaround/hubs) |
+| **Joint Multimodal Remedy** | **+303.82s / incident** saved | **56.0%** (highest recovery + downstream link resilience) |
 
-- **Key Policy Takeaway**: Link-level physical & signal upgrades (TSP + headway pacing + dedicated ROW) prevent incremental delay accumulation along a 25-stop corridor (~85–110s cumulative trip savings) and buffer against upstream and signal shocks (13%–47% reduction), while turnaround schedule recovery absorption is essential to clear large pre-existing upstream backlogs.
+- **Key Policy Takeaway**: Link-level physical & signal upgrades (TSP + headway pacing + dedicated ROW) prevent incremental delay accumulation along a 25-stop corridor (~65–95s cumulative trip savings) and buffer against upstream, precipitation, and signal shocks (21%–52%+ reduction), while turnaround schedule recovery absorption restores **56.0%** of severely delayed trips to on-time status.
 
 *Exhibit*: `reports/figures/xai/counterfactual_policy_impact.png`, `reports/figures/xai/counterfactual_case_study.png`
 
@@ -197,9 +197,9 @@ $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is
 1. **Implement Dynamic Headway Pacing**:
    - Shift dispatch optimization from static schedule adherence to active headway holding at major transfer hubs (e.g., Rondo Daszyńskiego, Dworzec Centralny) to prevent delay cascading.
 2. **Target Dedicated ROW Upgrades**:
-   - Prioritize bus lane allocation on mixed-traffic corridors with severe peak sensitivity (Urban & Suburban feeder corridors, Puławska, Al. Jerozolimskie).
+   - Prioritize bus lane allocation on mixed-traffic corridors with severe peak and wet-weather sensitivity (Urban & Suburban feeder corridors, Puławska, Al. Jerozolimskie).
 3. **Deploy Corridor-Wide Transit Signal Priority (TSP)**:
-   - Target TSP green-extension at high-density signalized intersections ($\ge 5$ signals/link) to save ~3.45s per link (~86s per 25-stop route).
+   - Target TSP green-extension at high-density signalized intersections ($\ge 5$ signals/link) to save ~2.1–3.5s per link (~55–85s per 25-stop route).
 
 ---
 
@@ -207,8 +207,8 @@ $$\Delta t_{\text{run}, ist} = \alpha_i + \lambda_t + \beta_1 \text{Signals}_{is
 
 - **Codebase**: Fully reproducible, modular Python package.
 - **Production Daemons**: 10s Warsaw City API poller (`historian_daemon.py`) + GTFS-RT poller (`collector_daemon.py`) with automated daily Parquet materialization.
-- **Scalability**: Vectorized NumPy Silver/Gold reconstruction (**10.2× / 5.0× speedups** with multi-core parallelism) and DuckDB hash-equi joins (**11.80M rows fused in 39.7s**) with 100% bit-exact historical feature invariance.
-- **Unit & Integration Test Suite**: **100% pass rate across all 111 unit and integration tests**.
+- **Scalability**: Vectorized NumPy Silver/Gold reconstruction (**10.2× / 5.0× speedups** with multi-core parallelism) and DuckDB hash-equi joins (**18.33M rows fused in 89.4s**) with 100% bit-exact historical feature invariance.
+- **Unit & Integration Test Suite**: **100% pass rate across all unit and integration tests**.
 - **Open Access**: Complete codebase, data pipelines, and documentation hosted at:  
   [`https://github.com/giangh14cqt/warsaw-public-transport-monitor`](https://github.com/giangh14cqt/warsaw-public-transport-monitor)
 
