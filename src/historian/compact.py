@@ -773,25 +773,45 @@ if __name__ == "__main__":
     # If running on a Docker host where bare system python3 lacks pandas/pyarrow,
     # automatically delegate execution into a transient container using the historian image.
     if (pd is None or pa is None) and not args.skip_parquet and os.getenv("IN_DOCKER_COMPACT") != "1":
-        if shutil.which("docker"):
+        docker_bin = shutil.which("docker")
+        if docker_bin is None:
+            for candidate in ("/usr/bin/docker", "/usr/local/bin/docker", "/snap/bin/docker"):
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    docker_bin = candidate
+                    break
+
+        if docker_bin:
+            # Under cron on rootless-Docker hosts, XDG_RUNTIME_DIR and DOCKER_HOST are unset.
+            # Auto-detect /run/user/<uid>/docker.sock when DOCKER_HOST is not explicitly configured.
+            if not os.getenv("DOCKER_HOST") and hasattr(os, "getuid"):
+                runtime_dir = os.getenv("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+                rootless_sock = os.path.join(runtime_dir, "docker.sock")
+                if os.path.exists(rootless_sock):
+                    os.environ["XDG_RUNTIME_DIR"] = runtime_dir
+                    os.environ["DOCKER_HOST"] = f"unix://{rootless_sock}"
+
             docker_img = ""
+            inspect_errors: List[str] = []
             for cname in ("warsaw_historian_daemon", "warsaw_telemetry_daemon"):
                 try:
                     out = subprocess.check_output(
-                        ["docker", "inspect", "--format={{.Config.Image}}", cname],
-                        stderr=subprocess.DEVNULL,
+                        [docker_bin, "inspect", "--format={{.Config.Image}}", cname],
+                        stderr=subprocess.PIPE,
                         text=True,
                     ).strip()
                     if out:
                         docker_img = out
                         break
-                except Exception:
-                    continue
+                except subprocess.CalledProcessError as exc:
+                    err_msg = (exc.stderr or str(exc)).strip()
+                    inspect_errors.append(f"{cname}: {err_msg}")
+                except Exception as exc:
+                    inspect_errors.append(f"{cname}: {exc}")
 
             if docker_img:
                 proj_root = str(paths.root)
                 cmd = [
-                    "docker",
+                    docker_bin,
                     "run",
                     "--rm",
                     "-e",
@@ -811,7 +831,17 @@ if __name__ == "__main__":
                 logger.info(
                     f"Host python3 lacks pandas/pyarrow; delegating compaction & Parquet materialization to Docker image '{docker_img}'..."
                 )
-                os.execvp("docker", cmd)
+                os.execvp(docker_bin, cmd)
+            elif inspect_errors:
+                logger.warning(
+                    "Host python3 lacks pandas/pyarrow and Docker delegation failed "
+                    f"(DOCKER_HOST={os.getenv('DOCKER_HOST', '<unset>')}): {'; '.join(inspect_errors)}"
+                )
+        else:
+            logger.warning(
+                "Host python3 lacks pandas/pyarrow and 'docker' binary was not found in PATH; "
+                "daily bronze_parquet materialization will be skipped."
+            )
 
     compactor = HourlyBronzeCompactor(compression_level=args.level)
     sources = [args.source] if args.source else None
