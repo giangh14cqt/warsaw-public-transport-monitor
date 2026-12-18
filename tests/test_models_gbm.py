@@ -158,6 +158,42 @@ class TestModelsGBM(unittest.TestCase):
         lower, upper = gbm._winsor_bounds["prev_stop_delay"]
         self.assertLess(upper, 5000.0)
 
+    def test_unconstrained_default_and_native_nan_preservation(self):
+        """Verify monotone constraints are disabled by default and NaNs are preserved natively."""
+        rng = np.random.default_rng(123)
+        n = 600
+        row_flag = rng.choice([0.0, 1.0], n)
+        hw = rng.normal(0.0, 20.0, n)
+        hw[rng.random(n) < 0.2] = np.nan
+        # Positive confounded ROW association: unconstrained model must learn positive effect
+        y = 10.0 * row_flag + np.where(np.isnan(hw), 15.0, 0.2 * hw) + rng.normal(0, 1.0, n)
+        df_c = pd.DataFrame(
+            {
+                "is_dedicated_right_of_way": row_flag,
+                "headway_deviation": hw,
+                "inverse_sampling_weight": rng.uniform(0.5, 2.0, n),
+                "delta_t_run": y,
+            }
+        )
+        tr, va = df_c.iloc[:400], df_c.iloc[400:]
+        feats = ["is_dedicated_right_of_way", "headway_deviation"]
+
+        gbm_unc = GradientBoostingBenchmark(target_col="delta_t_run", model_type="lightgbm")
+        self.assertFalse(gbm_unc.use_monotone_constraints)
+        gbm_unc.train(tr, va, feats, n_estimators=40)
+
+        # Verify _prepare_data preserves NaNs rather than filling 0.0
+        X_prep, _ = gbm_unc._prepare_data(va, feats, is_training=False)
+        self.assertTrue(X_prep["headway_deviation"].isna().any())
+
+        # Unconstrained model should capture the positive ROW shift in data
+        X0 = X_prep.copy()
+        X0["is_dedicated_right_of_way"] = 0.0
+        X1 = X_prep.copy()
+        X1["is_dedicated_right_of_way"] = 1.0
+        diff = float(np.mean(gbm_unc.model.predict(X1) - gbm_unc.model.predict(X0)))
+        self.assertGreater(diff, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

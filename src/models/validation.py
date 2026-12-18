@@ -399,6 +399,28 @@ class PurgedTemporalBlockSplitter:
                     train_mask = train_mask & (~in_purged_fold)
                 val_mask = val_mask & (~in_purged_fold)
 
+            # Purge physical vehicles rotating across fold boundary within rotation window
+            if self.purge_trips and self.vehicle_col in df_sorted.columns and embargo_mins > 0:
+                rot_win = pd.Timedelta(minutes=max(45.0, embargo_mins * 1.5))
+                pre_vehs = set(
+                    df_sorted[
+                        (df_sorted[time_col] >= (t_train_cutoff - rot_win))
+                        & (df_sorted[time_col] <= t_train_cutoff)
+                    ][self.vehicle_col].dropna()
+                )
+                post_vehs = set(
+                    df_sorted[
+                        (df_sorted[time_col] >= t_val_start)
+                        & (df_sorted[time_col] <= (t_val_start + rot_win))
+                    ][self.vehicle_col].dropna()
+                )
+                rot_vehs = pre_vehs & post_vehs
+                if rot_vehs:
+                    val_mask = val_mask & ~(
+                        df_sorted[self.vehicle_col].isin(rot_vehs)
+                        & (df_sorted[time_col] <= (t_val_start + rot_win))
+                    )
+
             train_fold = df_sorted[train_mask].copy()
             val_fold = df_sorted[val_mask].copy()
 
@@ -506,9 +528,9 @@ class PurgedTemporalBlockSplitter:
                 audit["violations"].append(msg)
                 audit["is_leakage_free"] = False
 
-        # Check 3: Boundary-crossing active trajectory check
+        # Check 3: Boundary-crossing active trajectory check (Train-Val AND Val-Test)
         if self.trip_col in train_df.columns and self.trip_col in val_df.columns:
-            # Check trips that were active within the cutoff boundary window
+            # Train-Val boundary trips
             train_boundary_trips = set(
                 train_df[train_df[time_col] >= (train_max_t - pd.Timedelta(minutes=30))][
                     self.trip_col
@@ -526,6 +548,85 @@ class PurgedTemporalBlockSplitter:
                 )
                 audit["violations"].append(msg)
                 audit["is_leakage_free"] = False
+
+            # Val-Test boundary trips
+            if (
+                test_df is not None
+                and not test_df.empty
+                and self.trip_col in test_df.columns
+            ):
+                test_min_t = pd.to_datetime(test_df[time_col].min())
+                val_end_trips = set(
+                    val_df[val_df[time_col] >= (val_max_t - pd.Timedelta(minutes=30))][
+                        self.trip_col
+                    ]
+                )
+                test_start_trips = set(
+                    test_df[test_df[time_col] <= (test_min_t + pd.Timedelta(minutes=30))][
+                        self.trip_col
+                    ]
+                )
+                vt_boundary_overlap = val_end_trips.intersection(test_start_trips)
+                audit["val_test_boundary_crossing_overlap_count"] = len(vt_boundary_overlap)
+                if len(vt_boundary_overlap) > 0:
+                    msg = (
+                        f"Boundary Trajectory Leakage: {len(vt_boundary_overlap)} trips overlap "
+                        f"directly across Val-Test boundary window: {list(vt_boundary_overlap)[:5]}"
+                    )
+                    audit["violations"].append(msg)
+                    audit["is_leakage_free"] = False
+
+        # Check 3b: Physical vehicle-rotation leakage across Train-Val AND Val-Test boundaries
+        if (
+            self.purge_trips
+            and expected_embargo > 0
+            and self.vehicle_col in train_df.columns
+            and self.vehicle_col in val_df.columns
+        ):
+            rot_win = pd.Timedelta(minutes=max(45.0, expected_embargo * 1.5))
+            min_veh_gap_s = (pd.Timedelta(minutes=expected_embargo) + rot_win).total_seconds() - 5.0
+
+            def _count_vehicle_rotation_leaks(pre_df: pd.DataFrame, post_df: pd.DataFrame) -> int:
+                pre_max_t = pd.to_datetime(pre_df[time_col].max())
+                post_min_t = pd.to_datetime(post_df[time_col].min())
+                pre_sub = pre_df[pre_df[time_col] >= (pre_max_t - rot_win)]
+                post_sub = post_df[post_df[time_col] <= (post_min_t + rot_win)]
+                if pre_sub.empty or post_sub.empty:
+                    return 0
+                pre_last = pre_sub.groupby(self.vehicle_col, observed=True)[time_col].max()
+                post_first = post_sub.groupby(self.vehicle_col, observed=True)[time_col].min()
+                common = pre_last.index.intersection(post_first.index)
+                if len(common) == 0:
+                    return 0
+                gaps = (
+                    pd.to_datetime(post_first.loc[common]) - pd.to_datetime(pre_last.loc[common])
+                ).dt.total_seconds()
+                return int((gaps < min_veh_gap_s).sum())
+
+            tv_veh_leaks = _count_vehicle_rotation_leaks(train_df, val_df)
+            audit["train_val_vehicle_rotation_leak_count"] = tv_veh_leaks
+            if tv_veh_leaks > 0:
+                msg = (
+                    f"Vehicle Rotation Leakage: {tv_veh_leaks} physical vehicles rotate "
+                    f"across Train-Val boundary within < {min_veh_gap_s / 60.0:.1f}m"
+                )
+                audit["violations"].append(msg)
+                audit["is_leakage_free"] = False
+
+            if (
+                test_df is not None
+                and not test_df.empty
+                and self.vehicle_col in test_df.columns
+            ):
+                vt_veh_leaks = _count_vehicle_rotation_leaks(val_df, test_df)
+                audit["val_test_vehicle_rotation_leak_count"] = vt_veh_leaks
+                if vt_veh_leaks > 0:
+                    msg = (
+                        f"Vehicle Rotation Leakage: {vt_veh_leaks} physical vehicles rotate "
+                        f"across Val-Test boundary within < {min_veh_gap_s / 60.0:.1f}m"
+                    )
+                    audit["violations"].append(msg)
+                    audit["is_leakage_free"] = False
 
         # Check 4: Strict zero trip_id overlap check (if requested)
         if self.strict_zero_trip_id_overlap and self.trip_col in train_df.columns:

@@ -54,9 +54,37 @@ class TestPipelineRanges(unittest.TestCase):
             end_date="2026-10-08",
             is_epoch_seconds=False,
         )
-        self.assertIn("arrival_ts AT TIME ZONE", clause)
+        self.assertIn("CAST(arrival_ts AS TIMESTAMP)", clause)
+        self.assertNotIn("arrival_ts AT TIME ZONE", clause)
         self.assertIn(">= '2026-10-05'::DATE", clause)
         self.assertIn("<= '2026-10-08'::DATE", clause)
+
+    def test_build_date_filter_clause_utc_host_invariant(self):
+        """Naive local arrival_ts filtering must not shift by 1-2h when DuckDB runs under UTC."""
+        import duckdb
+
+        con = duckdb.connect(":memory:")
+        con.execute("SET TimeZone='UTC'")
+        clause = build_date_filter_clause(
+            "arrival_ts",
+            start_date="2026-10-20",
+            end_date="2026-10-20",
+            is_epoch_seconds=False,
+        )
+        rows = con.execute(
+            f"""
+            WITH t AS (
+                SELECT TIMESTAMP '2026-10-20 00:30:00' AS arrival_ts
+                UNION ALL SELECT TIMESTAMP '2026-10-20 23:30:00'
+                UNION ALL SELECT TIMESTAMP '2026-10-21 00:30:00'
+            )
+            SELECT arrival_ts FROM t WHERE {clause} ORDER BY 1
+            """
+        ).fetchall()
+        con.close()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(str(rows[0][0]), "2026-10-20 00:30:00")
+        self.assertEqual(str(rows[1][0]), "2026-10-20 23:30:00")
 
     def test_build_date_filter_clause_empty(self):
         clause = build_date_filter_clause("arrival_ts")

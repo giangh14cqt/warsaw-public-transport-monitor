@@ -1,16 +1,16 @@
-cohort,model,val_mae,val_rmse,val_medae,val_wape,val_r2,val_mae_dry,val_mae_rain,val_mae_peak,val_mae_offpeak
-pooled,TWFE Panel Regression,28.1359,43.4774,19.3492,98.4609,0.0213,28.01,28.47,31.1,26.46
-pooled,LightGBM Regressor,26.1564,41.4467,17.3712,91.5339,0.1106,26.04,26.46,29.06,24.51
-pooled,CatBoost Regressor,26.8031,42.2026,17.8729,93.7971,0.0779,26.68,27.14,29.79,25.11
-urban_tram,TWFE Panel Regression,24.5433,34.9435,16.9919,98.9507,0.015,24.54,24.54,25.09,24.2
-urban_tram,LightGBM Regressor,19.9062,29.3497,13.5282,80.2553,0.3051,19.87,19.99,20.56,19.5
-urban_tram,CatBoost Regressor,21.2547,30.6699,14.9635,85.6919,0.2412,21.24,21.3,21.93,20.83
-urban_bus,TWFE Panel Regression,29.566,46.5538,20.0153,98.179,0.0192,29.38,30.07,33.62,27.28
-urban_bus,LightGBM Regressor,27.4375,44.4147,17.7793,91.1109,0.1073,27.26,27.93,31.41,25.2
-urban_bus,CatBoost Regressor,28.1083,45.2538,18.2007,93.3385,0.0732,27.92,28.62,32.17,25.82
-suburban_bus,TWFE Panel Regression,28.0727,43.1602,20.2941,97.716,0.0276,27.85,28.66,31.2,26.26
-suburban_bus,LightGBM Regressor,23.919,38.7069,16.6632,83.2575,0.2179,23.73,24.41,26.76,22.27
-suburban_bus,CatBoost Regressor,25.4607,40.6039,17.9417,88.6242,0.1394,25.24,26.03,28.48,23.71
-night_bus,TWFE Panel Regression,26.2104,35.4948,21.203,99.0896,0.012,26.29,25.79,,26.21
-night_bus,LightGBM Regressor,21.7203,30.2924,17.1973,82.1145,0.2804,21.8,21.29,,21.72
-night_bus,CatBoost Regressor,23.5875,32.4131,18.8514,89.1737,0.1761,23.66,23.21,,23.59
+cohort,model,test_mae,test_rmse,test_medae,test_p95_error,test_wape,test_r2,test_mae_dry,test_mae_rain,test_mae_peak,test_mae_offpeak
+pooled,TWFE Panel Regression,27.8221,42.6549,19.2658,76.3135,98.5741,0.0225,27.71,28.12,30.54,26.26
+pooled,LightGBM Regressor,25.8541,40.6284,17.4894,71.8705,91.6015,0.1132,25.75,26.14,28.55,24.3
+pooled,CatBoost Regressor,26.7177,41.6489,18.1398,73.929,94.6612,0.0681,26.6,27.03,29.49,25.13
+urban_tram,TWFE Panel Regression,24.3998,34.6561,17.0423,68.1131,98.8053,0.0194,24.43,24.33,24.89,24.1
+urban_tram,LightGBM Regressor,19.4149,28.843,13.1119,56.895,78.6194,0.3208,19.4,19.46,20.0,19.06
+urban_tram,CatBoost Regressor,21.1089,30.5647,14.8016,59.7134,85.4791,0.2373,21.11,21.12,21.69,20.75
+urban_bus,TWFE Panel Regression,29.1619,45.4014,19.9374,80.8095,98.4058,0.0212,28.98,29.65,32.88,27.01
+urban_bus,LightGBM Regressor,27.0525,43.284,17.9241,75.8975,91.2877,0.1104,26.88,27.52,30.71,24.94
+urban_bus,CatBoost Regressor,27.9375,44.3545,18.5856,78.1719,94.2741,0.0658,27.75,28.45,31.69,25.77
+suburban_bus,TWFE Panel Regression,27.9066,43.2278,20.1554,72.5909,97.7413,0.0266,27.71,28.42,30.94,26.12
+suburban_bus,LightGBM Regressor,23.5967,38.5707,16.4688,62.7995,82.6462,0.225,23.44,24.01,26.32,21.99
+suburban_bus,CatBoost Regressor,25.3605,40.6742,17.9318,66.8623,88.824,0.1382,25.18,25.85,28.28,23.64
+night_bus,TWFE Panel Regression,26.8695,39.0968,21.3346,68.1232,100.1192,0.017,26.95,26.44,,26.87
+night_bus,LightGBM Regressor,22.5709,34.6591,17.612,57.9687,84.1022,0.2275,22.66,22.11,,22.57
+night_bus,CatBoost Regressor,24.0784,36.1484,18.8881,61.9615,89.7194,0.1596,24.16,23.65,,24.08

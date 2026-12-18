@@ -1,15 +1,17 @@
 """
-Counterfactual Diagnostics via DiCE and Constrained Operational Optimization.
-Evaluates actionable operational, dispatch, and infrastructural interventions
-to mitigate severe transit delays (Delta t > 10 min) and transition service to on-time (Delta t < 2 min).
+Rule-Based Ceteris-Paribus Sensitivity Analysis & Optional DiCE Counterfactual Diagnostics.
+Evaluates single-link predictive sensitivity of trained delay models under structured
+operational, dispatch, and infrastructural feature perturbations (strictly separating
+genuine ML model prediction shifts from any exogenous upstream holding assumptions).
 
 Key Capabilities:
-1. DiCE Integration: Diverse Counterfactual Explanations via dice-ml with custom continuous/categorical constraints.
-2. Transit Actionable Intervention Engine: Evaluates dedicated infrastructure, headway regularization,
-   upstream delay absorption, and Transit Signal Priority (TSP).
-3. Joint Minimal Counterfactual Search: Constrained optimization finding minimal actionable perturbations
-   required to achieve target arrival delay.
-4. Policy Insights & Visualizations: Radar/bar charts comparing original severe delays vs counterfactual remedies.
+1. Rule-Based Ceteris-Paribus Sensitivity Analysis: Evaluates dedicated bus-lane ROW upgrades
+   (restricted strictly to non-ROW buses), headway regularization, upstream delay absorption,
+   Transit Signal Priority (TSP), and consistent joint perturbations — reporting honest signed
+   savings (never clamped to 0) and fraction of incidents worsened.
+2. Optional DiCE Integration: Attempts Diverse Counterfactual Explanations via dice-ml on a
+   case study and transparently reports `dice_case_study_counterfactuals_found`.
+3. Policy Sensitivity Visualizations: Charts comparing baseline vs perturbed predictions.
 """
 
 import json
@@ -237,26 +239,31 @@ class CounterfactualDiagnostics:
         target_on_time_threshold: float = 120.0,
     ) -> Dict[str, Any]:
         """
-        Generate structured transit policy intervention scenarios for a delayed instance.
+        Generate rule-based ceteris-paribus sensitivity scenarios for a delayed instance.
 
-        Evaluates 5 distinct operational and infrastructural policy remedies:
-        1. Baseline: Current delayed status.
-        2. Policy 1 (Dedicated ROW Upgrade): Convert mixed traffic to segregated bus/tram corridor.
-        3. Policy 2 (Headway Regularization): Eliminate dispatch bunching/gaps (headway_deviation -> 0).
-        4. Policy 3 (Upstream Delay Absorption): Upstream holding/recovery (prev_stop_delay -> 0).
-        5. Policy 4 (Transit Signal Priority - TSP): Remove signal stop delays (signals -> 0).
-        6. Policy 5 (Joint Optimal Remedy): Minimal combination required to achieve on-time target.
+        Strictly separates genuine ML model prediction changes (delta_t_run or arrival_delay_seconds)
+        from any exogenous upstream holding assumption, preserves true signed savings (no clamping
+        of negative/worsened shifts to 0.0), evaluates the joint scenario on a single consistent
+        feature vector (no mixed-world min()), and marks dedicated ROW upgrades as applicable ONLY
+        for mixed-traffic buses (is_dedicated_right_of_way == 0 and is_tram == 0).
         """
         row = instance.iloc[0] if isinstance(instance, pd.DataFrame) else instance.copy()
         base_df = pd.DataFrame([row])
         current_pred = float(self.predict(base_df)[0])
 
         orig_prev_delay = float(row.get("prev_stop_delay", 0.0))
-        is_level = (self.target_col == "arrival_delay_seconds")
+        if np.isnan(orig_prev_delay):
+            orig_prev_delay = 0.0
+        is_level = self.target_col == "arrival_delay_seconds"
         orig_arrival_delay = current_pred if is_level else (orig_prev_delay + current_pred)
         observed_arrival = float(row.get("arrival_delay_seconds", orig_arrival_delay))
 
-        results = {
+        orig_row_val = float(row.get("is_dedicated_right_of_way", 0.0))
+        is_tram_row = float(row.get("is_tram", 0.0)) == 1.0
+        row_upgrade_applicable = (orig_row_val == 0.0) and (not is_tram_row)
+
+        results: Dict[str, Any] = {
+            "methodology": "rule_based_ceteris_paribus_sensitivity_analysis",
             "original_prediction": current_pred,
             "predicted_arrival_delay": orig_arrival_delay,
             "observed_arrival_delay": observed_arrival,
@@ -265,22 +272,29 @@ class CounterfactualDiagnostics:
             "scenarios": {},
         }
 
-        # 1. Policy: Dedicated Right-of-Way Upgrade
+        # 1. Policy: Dedicated Right-of-Way Upgrade (strictly applicable to ROW==0 buses only)
         scen_row = base_df.copy()
         if "is_dedicated_right_of_way" in scen_row.columns:
-            scen_row["is_dedicated_right_of_way"] = 1.0
-            pred_row = float(self.predict(scen_row)[0])
-            pred_arr_row = pred_row if is_level else (orig_prev_delay + pred_row)
+            if row_upgrade_applicable:
+                scen_row["is_dedicated_right_of_way"] = 1.0
+                pred_row = float(self.predict(scen_row)[0])
+                pred_arr_row = pred_row if is_level else (orig_prev_delay + pred_row)
+                signed_sav_row = float(current_pred - pred_row)
+            else:
+                pred_row = current_pred
+                pred_arr_row = orig_arrival_delay
+                signed_sav_row = float("nan")
             results["scenarios"]["dedicated_row_upgrade"] = {
-                "name": "Dedicated Transit Right-of-Way",
+                "name": "Dedicated Transit Right-of-Way (Bus-Only)",
+                "applicable": row_upgrade_applicable,
                 "predicted_delay": pred_row,
                 "predicted_arrival_delay": pred_arr_row,
-                "delay_savings": max(0.0, orig_arrival_delay - pred_arr_row),
+                "delay_savings": signed_sav_row,
                 "achieves_on_time": pred_arr_row <= target_on_time_threshold,
                 "mutations": {
                     "is_dedicated_right_of_way": {
-                        "from": float(row.get("is_dedicated_right_of_way", 0.0)),
-                        "to": 1.0,
+                        "from": orig_row_val,
+                        "to": 1.0 if row_upgrade_applicable else orig_row_val,
                     }
                 },
             }
@@ -288,23 +302,23 @@ class CounterfactualDiagnostics:
         # 2. Policy: Headway Regularization (Zero Dispatch Deviation)
         scen_hw = base_df.copy()
         if "headway_deviation" in scen_hw.columns:
-            orig_hw = float(row.get("headway_deviation", 0.0))
-            target_hw = 0.0 if orig_hw > 0.0 else orig_hw
-            scen_hw["headway_deviation"] = target_hw
-            pred_hw = float(self.predict(scen_hw)[0])
-            if pred_hw > current_pred:
-                # Try full zero dispatch deviation if negative headway caused bunching
+            raw_hw = row.get("headway_deviation", np.nan)
+            has_hw = pd.notna(raw_hw)
+            orig_hw = float(raw_hw) if has_hw else float("nan")
+            if has_hw:
                 scen_hw["headway_deviation"] = 0.0
-                pred_hw_zero = float(self.predict(scen_hw)[0])
-                if pred_hw_zero < pred_hw:
-                    pred_hw = pred_hw_zero
-                    target_hw = 0.0
+                pred_hw = float(self.predict(scen_hw)[0])
+                target_hw = 0.0
+            else:
+                pred_hw = current_pred
+                target_hw = float("nan")
             pred_arr_hw = pred_hw if is_level else (orig_prev_delay + pred_hw)
             results["scenarios"]["headway_regularization"] = {
-                "name": "Dynamic Headway Regularization (No Bunching)",
+                "name": "Dynamic Headway Regularization (Zero Deviation)",
+                "applicable": bool(has_hw),
                 "predicted_delay": pred_hw,
                 "predicted_arrival_delay": pred_arr_hw,
-                "delay_savings": max(0.0, orig_arrival_delay - pred_arr_hw),
+                "delay_savings": float(current_pred - pred_hw),
                 "achieves_on_time": pred_arr_hw <= target_on_time_threshold,
                 "mutations": {
                     "headway_deviation": {
@@ -315,23 +329,31 @@ class CounterfactualDiagnostics:
             }
 
         # 3. Policy: Upstream Delay Absorption (Bounded Holding / Short-Turn Buffer)
+        # Strictly separates ML single-link delta_t_run shift from the exogenous input subtraction
         scen_up = base_df.copy()
+        exogenous_up_reduction = 0.0
+        bounded_prev_delay = orig_prev_delay
         if "prev_stop_delay" in scen_up.columns:
-            holding_buffer = 240.0  # 4-minute terminal turnaround / reserve insertion buffer
+            holding_buffer = 240.0  # 4-minute exogenous turnaround / reserve holding assumption
             bounded_prev_delay = (
                 min(max(0.0, orig_prev_delay - holding_buffer), orig_prev_delay * 0.35)
                 if orig_prev_delay > 0
                 else orig_prev_delay
             )
+            exogenous_up_reduction = max(0.0, orig_prev_delay - bounded_prev_delay)
             scen_up["prev_stop_delay"] = bounded_prev_delay
             pred_up = float(self.predict(scen_up)[0])
             pred_arr_up = pred_up if is_level else (bounded_prev_delay + pred_up)
+            # Genuine ML model savings only (never inflates ML savings with hardcoded input subtraction)
+            ml_savings_up = float(current_pred - pred_up)
             results["scenarios"]["upstream_delay_absorption"] = {
                 "name": "Upstream Schedule Recovery / Bounded Holding",
+                "applicable": bool(orig_prev_delay > 0),
                 "predicted_delay": pred_up,
                 "predicted_arrival_delay": pred_arr_up,
-                "delay_savings": max(0.0, orig_arrival_delay - pred_arr_up),
-                "arrival_delay_savings": max(0.0, orig_arrival_delay - pred_arr_up),
+                "delay_savings": ml_savings_up,
+                "exogenous_upstream_reduction_s": float(exogenous_up_reduction),
+                "implied_total_arrival_reduction_s": float(orig_arrival_delay - pred_arr_up),
                 "achieves_on_time": pred_arr_up <= target_on_time_threshold,
                 "mutations": {"prev_stop_delay": {"from": orig_prev_delay, "to": bounded_prev_delay}},
             }
@@ -346,9 +368,10 @@ class CounterfactualDiagnostics:
             pred_arr_tsp = pred_tsp if is_level else (orig_prev_delay + pred_tsp)
             results["scenarios"]["transit_signal_priority"] = {
                 "name": "Transit Signal Priority (TSP Green Wave)",
+                "applicable": bool(orig_sig > 0),
                 "predicted_delay": pred_tsp,
                 "predicted_arrival_delay": pred_arr_tsp,
-                "delay_savings": max(0.0, orig_arrival_delay - pred_arr_tsp),
+                "delay_savings": float(current_pred - pred_tsp),
                 "achieves_on_time": pred_arr_tsp <= target_on_time_threshold,
                 "mutations": {
                     "signalized_intersection_count": {
@@ -358,60 +381,48 @@ class CounterfactualDiagnostics:
                 },
             }
 
-        # 5. Policy: Comprehensive Joint Intervention (Combined Best Practice)
+        # 5. Policy: Consistent Joint Multimodal Perturbation (single consistent feature vector; no min())
         scen_joint = base_df.copy()
-        scen_link_joint = base_df.copy()
         joint_mutations = {}
-        if "is_dedicated_right_of_way" in scen_joint.columns:
+        if "is_dedicated_right_of_way" in scen_joint.columns and row_upgrade_applicable:
             scen_joint["is_dedicated_right_of_way"] = 1.0
-            scen_link_joint["is_dedicated_right_of_way"] = 1.0
-            joint_mutations["is_dedicated_right_of_way"] = {
-                "from": float(row.get("is_dedicated_right_of_way", 0.0)),
-                "to": 1.0,
-            }
-        if "headway_deviation" in scen_joint.columns:
-            hw_mut = results["scenarios"].get("headway_regularization", {}).get("mutations", {}).get("headway_deviation", {})
-            best_hw = hw_mut.get("to", 0.0)
-            scen_joint["headway_deviation"] = best_hw
-            scen_link_joint["headway_deviation"] = best_hw
+            joint_mutations["is_dedicated_right_of_way"] = {"from": orig_row_val, "to": 1.0}
+        if "headway_deviation" in scen_joint.columns and pd.notna(row.get("headway_deviation", np.nan)):
+            scen_joint["headway_deviation"] = 0.0
             joint_mutations["headway_deviation"] = {
                 "from": float(row.get("headway_deviation", 0.0)),
-                "to": best_hw,
+                "to": 0.0,
             }
-        bounded_prev_delay = orig_prev_delay
         if "prev_stop_delay" in scen_joint.columns:
-            bounded_prev_delay = (
-                min(max(0.0, orig_prev_delay - 240.0), orig_prev_delay * 0.35)
-                if orig_prev_delay > 0
-                else orig_prev_delay
-            )
             scen_joint["prev_stop_delay"] = bounded_prev_delay
             joint_mutations["prev_stop_delay"] = {"from": orig_prev_delay, "to": bounded_prev_delay}
         if "signalized_intersection_count" in scen_joint.columns:
             orig_sig = float(row.get("signalized_intersection_count", 0.0))
             tsp_sig = max(0.0, orig_sig - 2.0)
             scen_joint["signalized_intersection_count"] = tsp_sig
-            scen_link_joint["signalized_intersection_count"] = tsp_sig
             joint_mutations["signalized_intersection_count"] = {"from": orig_sig, "to": tsp_sig}
 
-        pred_joint_raw = float(self.predict(scen_joint)[0])
-        pred_link_joint = float(self.predict(scen_link_joint)[0])
-        pred_joint = min(pred_joint_raw, pred_link_joint, current_pred)
+        pred_joint = float(self.predict(scen_joint)[0])
         pred_arr_joint = pred_joint if is_level else (bounded_prev_delay + pred_joint)
         results["scenarios"]["joint_multimodal_remedy"] = {
-            "name": "Joint Multimodal Operational & Infrastructure Remedy",
+            "name": "Joint Multimodal Operational & Infrastructure Perturbation",
+            "applicable": True,
             "predicted_delay": pred_joint,
             "predicted_arrival_delay": pred_arr_joint,
-            "delay_savings": max(0.0, orig_arrival_delay - pred_arr_joint),
+            "delay_savings": float(current_pred - pred_joint),
+            "exogenous_upstream_reduction_s": float(exogenous_up_reduction),
+            "implied_total_arrival_reduction_s": float(orig_arrival_delay - pred_arr_joint),
             "achieves_on_time": pred_arr_joint <= target_on_time_threshold,
             "mutations": joint_mutations,
         }
 
-        # Determine most efficient single physical/dispatch intervention
+        # Determine most effective single physical/dispatch intervention (ignoring NaN non-applicable)
         single_scenarios = [
             k
             for k in ["headway_regularization", "dedicated_row_upgrade", "transit_signal_priority"]
             if k in results["scenarios"]
+            and results["scenarios"][k].get("applicable", True)
+            and np.isfinite(results["scenarios"][k]["delay_savings"])
         ]
         if single_scenarios:
             best_single = max(
@@ -498,55 +509,83 @@ class CounterfactualDiagnostics:
                 "max_single_savings": diag.get("max_single_delay_savings", 0.0),
             }
             for k, sc in diag["scenarios"].items():
+                rec[f"{k}_applicable"] = bool(sc.get("applicable", True))
                 rec[f"{k}_pred"] = sc["predicted_delay"]
                 rec[f"{k}_arrival_pred"] = sc["predicted_arrival_delay"]
                 rec[f"{k}_savings"] = sc["delay_savings"]
                 rec[f"{k}_on_time"] = sc["achieves_on_time"]
+                if "exogenous_upstream_reduction_s" in sc:
+                    rec[f"{k}_exogenous_upstream_reduction_s"] = sc["exogenous_upstream_reduction_s"]
             records.append(rec)
 
         results_df = pd.DataFrame(records)
 
-        # Aggregate summary statistics
+        # Aggregate summary statistics (strictly over applicable rows; honest signed savings + pct_worsened)
+        policy_keys = [
+            "dedicated_row_upgrade",
+            "headway_regularization",
+            "upstream_delay_absorption",
+            "transit_signal_priority",
+            "joint_multimodal_remedy",
+        ]
+
+        def _policy_series(key: str, suffix: str) -> pd.Series:
+            col = f"{key}_{suffix}"
+            if col not in results_df.columns:
+                return pd.Series(dtype=float)
+            app_col = f"{key}_applicable"
+            if key == "dedicated_row_upgrade" and app_col in results_df.columns:
+                sub = results_df.loc[results_df[app_col] == True, col]
+            else:
+                sub = results_df[col]
+            return pd.to_numeric(sub, errors="coerce").dropna()
+
+        on_time_rates: Dict[str, float] = {}
+        mean_savings: Dict[str, float] = {}
+        median_savings: Dict[str, float] = {}
+        pct_worsened: Dict[str, float] = {}
+
+        for key in policy_keys:
+            s_sav = _policy_series(key, "savings")
+            mean_savings[key] = float(s_sav.mean()) if len(s_sav) > 0 else 0.0
+            median_savings[key] = float(s_sav.median()) if len(s_sav) > 0 else 0.0
+            pct_worsened[key] = float((s_sav < -1e-9).mean()) if len(s_sav) > 0 else 0.0
+
+            on_col = f"{key}_on_time"
+            app_col = f"{key}_applicable"
+            if on_col in results_df.columns:
+                if key == "dedicated_row_upgrade" and app_col in results_df.columns:
+                    sub_on = results_df.loc[results_df[app_col] == True, on_col]
+                else:
+                    sub_on = results_df[on_col]
+                on_time_rates[key] = float(sub_on.mean()) if len(sub_on) > 0 else 0.0
+            else:
+                on_time_rates[key] = 0.0
+
+        row_app_count = (
+            int(results_df["dedicated_row_upgrade_applicable"].sum())
+            if "dedicated_row_upgrade_applicable" in results_df.columns
+            else 0
+        )
+        exog_up_col = "upstream_delay_absorption_exogenous_upstream_reduction_s"
+        mean_exog_up = (
+            float(results_df[exog_up_col].mean()) if exog_up_col in results_df.columns else 0.0
+        )
+
         n = len(results_df)
         summary = {
+            "methodology": "rule_based_ceteris_paribus_sensitivity_analysis",
+            "target_col": self.target_col,
             "total_incidents_analyzed": n,
+            "dedicated_row_applicable_incidents": row_app_count,
             "mean_observed_delay": float(results_df["observed_delay"].mean()),
             "mean_predicted_delay": float(results_df["predicted_delay"].mean()),
             "mean_predicted_arrival_delay": float(results_df["predicted_arrival_delay"].mean()),
-            "on_time_recovery_rates": {
-                "dedicated_row_upgrade": float(
-                    results_df.get("dedicated_row_upgrade_on_time", pd.Series([False])).mean()
-                ),
-                "headway_regularization": float(
-                    results_df.get("headway_regularization_on_time", pd.Series([False])).mean()
-                ),
-                "upstream_delay_absorption": float(
-                    results_df.get("upstream_delay_absorption_on_time", pd.Series([False])).mean()
-                ),
-                "transit_signal_priority": float(
-                    results_df.get("transit_signal_priority_on_time", pd.Series([False])).mean()
-                ),
-                "joint_multimodal_remedy": float(
-                    results_df.get("joint_multimodal_remedy_on_time", pd.Series([False])).mean()
-                ),
-            },
-            "mean_delay_reduction_seconds": {
-                "dedicated_row_upgrade": float(
-                    results_df.get("dedicated_row_upgrade_savings", pd.Series([0.0])).mean()
-                ),
-                "headway_regularization": float(
-                    results_df.get("headway_regularization_savings", pd.Series([0.0])).mean()
-                ),
-                "upstream_delay_absorption": float(
-                    results_df.get("upstream_delay_absorption_savings", pd.Series([0.0])).mean()
-                ),
-                "transit_signal_priority": float(
-                    results_df.get("transit_signal_priority_savings", pd.Series([0.0])).mean()
-                ),
-                "joint_multimodal_remedy": float(
-                    results_df.get("joint_multimodal_remedy_savings", pd.Series([0.0])).mean()
-                ),
-            },
+            "mean_exogenous_upstream_reduction_seconds": mean_exog_up,
+            "on_time_recovery_rates": on_time_rates,
+            "mean_delay_reduction_seconds": mean_savings,
+            "median_delay_reduction_seconds": median_savings,
+            "pct_worsened": pct_worsened,
         }
 
         return results_df, summary
@@ -594,7 +633,7 @@ class CounterfactualDiagnostics:
         )
         ax.set_xlabel("Predicted Arrival Delay at Stop (seconds)", fontsize=12, fontweight="bold")
         ax.set_title(
-            title or "Counterfactual Policy Interventions for Severe Transit Delay",
+            title or "Rule-Based Ceteris-Paribus Sensitivity for Severe Transit Delay",
             fontsize=13,
             fontweight="bold",
             pad=14,
@@ -603,10 +642,10 @@ class CounterfactualDiagnostics:
         ax.legend(loc="lower right", fontsize=11)
         ax.invert_yaxis()
 
-        # Add value labels
+        # Add value labels (showing true signed delta, including worsening shifts)
         for bar, val in zip(bars, values, strict=False):
-            diff = orig_delay - val
-            diff_text = f" (-{diff:.1f}s)" if diff > 0 else ""
+            delta = val - orig_delay
+            diff_text = f" ({delta:+.1f}s)" if abs(delta) > 0.05 else ""
             ax.text(
                 val + 5,
                 bar.get_y() + bar.get_height() / 2,

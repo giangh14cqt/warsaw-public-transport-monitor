@@ -113,19 +113,23 @@ class GoldStopEventReconstructor:
             raise FileNotFoundError("No schedule_index.duckdb found for GTFS timetable lookups.")
         return str(db_files[-1])
 
-    def _parse_hhmmss_to_utc(self, date_str: str, time_str: str) -> int:
-        """Converts timetable 'HH:MM:SS' (which can be > 24 for late night trips) to UTC epoch."""
+    def _parse_hhmmss_to_utc(self, date_str: str, time_str: str, fold: int = 0) -> int:
+        """
+        Converts ZTM Warsaw GTFS timetable 'HH:MM:SS' (including >= 24:00:00) to UTC epoch seconds.
+        ZTM Warsaw encodes overnight service times >= 24:00:00 in local wall-clock time on the
+        following calendar day (e.g. 27:00:00 on DST fall-back night = 03:00 CET, not 02:00 CET).
+        Accepts optional `fold` (0=CEST, 1=CET) to disambiguate the repeated DST fall-back hour.
+        """
         try:
             parts = str(time_str).strip().split(":")
             h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
             day_offset = h // 24
             h = h % 24
 
-            dt_local = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(
-                hour=h, minute=m, second=s, tzinfo=WARSAW_TZ
+            base_date = datetime.datetime.strptime(date_str, "%Y-%m-%d") + datetime.timedelta(
+                days=day_offset
             )
-            if day_offset > 0:
-                dt_local += datetime.timedelta(days=day_offset)
+            dt_local = base_date.replace(hour=h, minute=m, second=s, tzinfo=WARSAW_TZ, fold=fold)
             return int(dt_local.astimezone(UTC_TZ).timestamp())
         except Exception:
             return 0

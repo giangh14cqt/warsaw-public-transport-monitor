@@ -14,17 +14,30 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
+def _inspect_mart_columns(mart_path: str) -> set:
+    """Safely inspect Parquet schema columns via DuckDB, returning empty set if unavailable."""
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(f"DESCRIBE SELECT * FROM '{mart_path}'").fetchall()
+        return {r[0] for r in rows}
+    except Exception:
+        return set()
+    finally:
+        con.close()
+
+
 def build_stratified_sampling_sql(
     mart_path: str,
     sample_size: int = 100000,
     date_where_sql: str = "",
     seed: int = 42,
     strata_quota: Optional[int] = None,
+    exclude_terminals: bool = True,
 ) -> str:
     """
     Constructs an optimized DuckDB SQL query that stratifies along orthogonal feature dimensions
-    (weather regime x infrastructure right-of-way x diurnal peak timing) and computes
-    exact Inverse Probability of Sampling (IPS) weights.
+    (3 weather regimes x 3 infrastructure ROW regimes x 2 diurnal peak regimes = 18 strata per day)
+    and computes exact global stop-level Horvitz-Thompson Inverse Probability of Sampling (IPS) weights.
 
     Parameters
     ----------
@@ -37,15 +50,31 @@ def build_stratified_sampling_sql(
     seed : int
         Random seed for deterministic pseudo-random hash ranking.
     strata_quota : Optional[int]
-        Max observations per stratum cell. If omitted, dynamically calculated as
-        ceil(sample_size / 12) with fallback redistribution.
+        Max trip observations per stratum cell across the full window. If omitted,
+        dynamically calculated as ceil(target_trips / 18).
+    exclude_terminals : bool
+        If True and `is_terminal_stop` exists in schema, filters `is_terminal_stop = FALSE`.
 
     Returns
     -------
     str
         DuckDB SQL query ready for execution or COPY streaming.
     """
-    where_filter = f"WHERE {date_where_sql}" if (date_where_sql and not date_where_sql.strip().upper().startswith("WHERE")) else date_where_sql
+    cols = _inspect_mart_columns(mart_path)
+    has_service_date = "service_date" in cols
+    has_is_terminal = "is_terminal_stop" in cols
+
+    conds = []
+    if date_where_sql and date_where_sql.strip():
+        stripped = date_where_sql.strip()
+        if stripped.upper().startswith("WHERE "):
+            stripped = stripped[6:].strip()
+        if stripped:
+            conds.append(f"({stripped})")
+    if exclude_terminals and has_is_terminal:
+        conds.append("(is_terminal_stop = FALSE)")
+
+    where_filter = f"WHERE {' AND '.join(conds)}" if conds else ""
 
     if sample_size <= 0:
         # Full dataset with unit weights
@@ -57,33 +86,43 @@ def build_stratified_sampling_sql(
 
     if strata_quota and strata_quota > 0:
         quota = strata_quota
+        cap_expr = f"GREATEST(1, CAST(CEIL(CAST({quota} AS DOUBLE) / GREATEST(_n_days, 1)) AS BIGINT))"
     else:
-        # Average Warsaw trip contains ~25 stops
+        # Average Warsaw trip contains ~25 stops; 3 weather x 3 infra x 2 time = 18 strata
         avg_stops_per_trip = 25
         target_trips = max(1, sample_size // avg_stops_per_trip)
-        quota = max(1, int((target_trips + 11) // 12))
+        cap_expr = f"GREATEST(1, CAST(CEIL(CAST({target_trips} AS DOUBLE) / GREATEST(_n_active_cells, 1)) AS BIGINT))"
+
+    if has_service_date:
+        trip_key_expr = "trip_id || '_' || COALESCE(CAST(service_date AS VARCHAR), CAST(arrival_ts AS DATE)::VARCHAR)"
+        trip_key_expr_b = "b.trip_id || '_' || COALESCE(CAST(b.service_date AS VARCHAR), CAST(b.arrival_ts AS DATE)::VARCHAR)"
+        service_day_expr = "MIN(COALESCE(CAST(service_date AS VARCHAR), CAST(arrival_ts AS DATE)::VARCHAR))"
+    else:
+        trip_key_expr = "trip_id || '_' || CAST(arrival_ts AS DATE)::VARCHAR"
+        trip_key_expr_b = "b.trip_id || '_' || CAST(b.arrival_ts AS DATE)::VARCHAR"
+        service_day_expr = "CAST(MIN(arrival_ts) AS DATE)::VARCHAR"
 
     return f"""
         WITH trip_metrics AS (
-            SELECT 
-                trip_id || '_' || CAST(arrival_ts AS DATE)::VARCHAR AS _trip_instance,
-                CAST(MIN(arrival_ts) AS DATE)::VARCHAR AS _service_day,
+            SELECT
+                {trip_key_expr} AS _trip_instance,
+                {service_day_expr} AS _service_day,
                 -- 1. Meteorological Regime (Max severity across trip duration)
-                CASE 
+                CASE
                     WHEN MAX(precipitation_mm) > 1.0 THEN 'mod_heavy_rain'
                     WHEN MAX(precipitation_mm) > 0.0 THEN 'light_rain'
                     ELSE 'dry'
                 END AS _regime_weather,
 
                 -- 2. Infrastructure Right-of-Way Regime
-                CASE 
+                CASE
                     WHEN MAX(CASE WHEN transit_cohort = 'urban_tram' OR is_tram = 1 THEN 1 ELSE 0 END) = 1 THEN 'tram_row'
                     WHEN MAX(CASE WHEN is_dedicated_right_of_way THEN 1 ELSE 0 END) = 1 THEN 'bus_dedicated_row'
                     ELSE 'bus_mixed_traffic'
                 END AS _regime_infra,
 
                 -- 3. Temporal Congestion Peak Regime
-                CASE 
+                CASE
                     WHEN MAX(is_peak_hour) = 1 THEN 'peak'
                     ELSE 'offpeak'
                 END AS _regime_time,
@@ -93,15 +132,18 @@ def build_stratified_sampling_sql(
             GROUP BY 1
         ),
         strata_trip_ranks AS (
-            SELECT 
+            SELECT
                 _trip_instance,
                 _service_day,
                 _regime_weather,
                 _regime_infra,
                 _regime_time,
-                COUNT(*) OVER (PARTITION BY _service_day, _regime_weather, _regime_infra, _regime_time) AS _n_stratum_trips_pop,
-                COUNT(*) OVER (PARTITION BY _service_day) AS _n_total_trips_pop,
+                _n_stops_in_trip,
+                -- Global stop-level population counts for exact Horvitz-Thompson IPS weights across all days
+                SUM(_n_stops_in_trip) OVER (PARTITION BY _service_day, _regime_weather, _regime_infra, _regime_time) AS _n_stratum_stops_pop,
+                SUM(_n_stops_in_trip) OVER () AS _n_total_stops_pop,
                 COUNT(DISTINCT _service_day) OVER () AS _n_days,
+                COUNT(DISTINCT (_service_day || '|' || _regime_weather || '|' || _regime_infra || '|' || _regime_time)) OVER () AS _n_active_cells,
                 ROW_NUMBER() OVER (
                     PARTITION BY _service_day, _regime_weather, _regime_infra, _regime_time
                     ORDER BY hash(_trip_instance || '_{seed}')
@@ -109,27 +151,32 @@ def build_stratified_sampling_sql(
             FROM trip_metrics
         ),
         sampled_trips AS (
-            SELECT 
+            SELECT
                 _trip_instance,
-                _n_stratum_trips_pop,
-                _n_total_trips_pop,
-                COUNT(*) OVER (PARTITION BY _service_day, _regime_weather, _regime_infra, _regime_time) AS _n_stratum_trips_sample,
-                COUNT(*) OVER (PARTITION BY _service_day) AS _n_total_trips_sample
+                _n_stratum_stops_pop,
+                _n_total_stops_pop,
+                SUM(_n_stops_in_trip) OVER (PARTITION BY _service_day, _regime_weather, _regime_infra, _regime_time) AS _n_stratum_stops_sample,
+                SUM(_n_stops_in_trip) OVER () AS _n_total_stops_sample
             FROM strata_trip_ranks
-            WHERE _rank_in_stratum <= GREATEST(1, CAST(CEIL(CAST({quota} AS DOUBLE) / GREATEST(_n_days, 1)) AS BIGINT))
+            WHERE _rank_in_stratum <= {cap_expr}
         )
-        SELECT 
+        SELECT
             b.*,
-            -- Inverse Sampling Weight: (Pop_k / Total_Pop) / (Sample_k / Total_Sample)
-            -- Guarantees mathematically unbiased expectations under stratified trip oversampling
+            -- Global Stop-Level Horvitz-Thompson IPS Weight:
+            -- (N_pop_stratum_stops / N_pop_total_stops) / (n_sample_stratum_stops / n_sample_total_stops)
+            -- Preserves exact population day, weather, weekend, and infrastructure shares with mean(w) = 1.0
             ROUND(
-                (CAST(s._n_stratum_trips_pop AS DOUBLE) / s._n_total_trips_pop) / 
-                NULLIF(CAST(s._n_stratum_trips_sample AS DOUBLE) / s._n_total_trips_sample, 0.0),
+                (CAST(s._n_stratum_stops_pop AS DOUBLE) / NULLIF(s._n_total_stops_pop, 0.0)) /
+                NULLIF(CAST(s._n_stratum_stops_sample AS DOUBLE) / NULLIF(s._n_total_stops_sample, 0.0), 0.0),
                 6
             ) AS inverse_sampling_weight
         FROM sampled_trips s
-        JOIN '{mart_path}' b
-          ON s._trip_instance = (b.trip_id || '_' || CAST(b.arrival_ts AS DATE)::VARCHAR)
+        JOIN (
+            SELECT *
+            FROM '{mart_path}'
+            {where_filter}
+        ) b
+          ON s._trip_instance = ({trip_key_expr_b})
         ORDER BY b.arrival_ts
     """
 
@@ -169,6 +216,7 @@ def load_feature_mart_sample(
     columns: Optional[list] = None,
     order_by: Optional[str] = None,
     hash_trip_id: bool = False,
+    hash_vehicle_id: bool = False,
 ) -> pd.DataFrame:
     """
     Loads a representative sample from a feature mart Parquet file or multi-month glob.
@@ -220,6 +268,8 @@ def load_feature_mart_sample(
                     col_type = schema_map[col]
                     if hash_trip_id and col == "trip_id":
                         select_exprs.append("hash(trip_id) AS trip_id")
+                    elif hash_vehicle_id and col == "vehicle_id":
+                        select_exprs.append("hash(vehicle_id) AS vehicle_id")
                     elif downcast_memory and col_type == "DOUBLE":
                         select_exprs.append(f'CAST("{col}" AS FLOAT) AS "{col}"')
                     elif downcast_memory and col_type == "BIGINT":

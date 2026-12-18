@@ -275,6 +275,63 @@ class TestModelsValidation(unittest.TestCase):
         m_nan = compute_regression_metrics([10.0, 20.0, np.nan], [12.0, 18.0, 15.0])
         self.assertAlmostEqual(m_nan["mae"], 2.0, places=2)
 
+    def test_verify_no_leakage_detects_val_test_and_vehicle_rotation(self):
+        """Verify audit catches Val-Test trip overlap and physical vehicle rotation across splits."""
+        splitter = PurgedTemporalBlockSplitter(time_col="arrival_ts", embargo_minutes=30.0)
+        train_df, val_df, test_df = splitter.split(self.df, train_ratio=0.35, val_ratio=0.35)
+
+        # 1. Inject Val-Test trip overlap
+        leaked_test = test_df.copy()
+        leaked_row = val_df.iloc[-1:].copy()
+        leaked_row["arrival_ts"] = test_df["arrival_ts"].min() + pd.Timedelta(seconds=10)
+        leaked_test = pd.concat([leaked_test, leaked_row], ignore_index=True)
+        with self.assertRaises(DataLeakageError):
+            splitter.verify_no_leakage(train_df, val_df, leaked_test, raise_on_error=True)
+
+        # 2. Inject physical vehicle rotation across Train-Val within < embargo + rot_win (75m)
+        veh_leaked_val = val_df.copy()
+        rot_row = val_df.iloc[:1].copy()
+        rot_row["trip_id"] = "brand_new_trip_after_turnaround"
+        rot_row["vehicle_id"] = train_df.iloc[-1]["vehicle_id"]
+        rot_row["arrival_ts"] = train_df["arrival_ts"].max() + pd.Timedelta(minutes=40)
+        veh_leaked_val = pd.concat([rot_row, veh_leaked_val], ignore_index=True)
+        with self.assertRaises(DataLeakageError):
+            splitter.verify_no_leakage(train_df, veh_leaked_val, test_df, raise_on_error=True)
+
+    def test_walk_forward_cv_purges_rotating_vehicles(self):
+        """Verify walk_forward_cv purges physical vehicles rotating across fold boundaries."""
+        base = pd.Timestamp("2026-10-05 06:00:00", tz="UTC")
+        rows = []
+        for i in range(60):
+            rows.append(
+                {
+                    "trip_id": f"t_{i // 3}",
+                    "vehicle_id": "rot_veh" if i in (29, 34) else f"v_{i}",
+                    "arrival_ts": base + pd.Timedelta(minutes=i * 10),
+                    "arrival_delay_seconds": float(i),
+                }
+            )
+        df_rot = pd.DataFrame(rows)
+        splitter = PurgedTemporalBlockSplitter(time_col="arrival_ts", embargo_minutes=30.0, purge_trips=True)
+        folds = list(splitter.walk_forward_cv(df_rot, n_splits=2, train_ratio=0.5, val_ratio=0.3))
+        self.assertGreaterEqual(len(folds), 1)
+        for tr, va in folds:
+            audit = splitter.verify_no_leakage(tr, va, raise_on_error=True)
+            self.assertTrue(audit["is_leakage_free"])
+
+    def test_weighted_regression_metrics(self):
+        """Verify IPS-weighted MAE, RMSE, MedAE, P95, WAPE, and R² respond to sample_weight."""
+        y_true = np.array([0.0, 10.0, 20.0, 100.0])
+        y_pred = np.array([0.0, 10.0, 20.0, 60.0])  # Error = [0, 0, 0, 40]
+        w_heavy_tail = np.array([1.0, 1.0, 1.0, 7.0])
+        m_unw = compute_regression_metrics(y_true, y_pred)
+        m_w = compute_regression_metrics(y_true, y_pred, sample_weight=w_heavy_tail)
+        # Unweighted MAE = 10.0, weighted MAE = (7*40)/10 = 28.0
+        self.assertAlmostEqual(m_unw["mae"], 10.0, places=4)
+        self.assertAlmostEqual(m_w["mae"], 28.0, places=4)
+        self.assertIn("p95_error", m_w)
+        self.assertAlmostEqual(m_w["medae"], 40.0, places=4)
+
     def test_production_feature_mart_zero_leakage(self):
         """Verify zero leakage protocol on production feature mart parquet if present."""
         mart_path = "data/processed/feature_mart.parquet"

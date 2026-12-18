@@ -60,6 +60,8 @@ def get_polish_public_holidays(year: int) -> Set[datetime.date]:
         datetime.date(year, 12, 25), # Boże Narodzenie (pierwszy dzień)
         datetime.date(year, 12, 26), # Boże Narodzenie (drugi dzień)
     }
+    if year >= 2025:
+        holidays.add(datetime.date(year, 12, 24))  # Wigilia Bożego Narodzenia (statutory since 2025)
     return holidays
 
 

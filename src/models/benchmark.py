@@ -30,44 +30,45 @@ def classify_cohort(df: pd.DataFrame) -> pd.Series:
 def compute_regime_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
-    val_df: pd.DataFrame,
-    fallback_y_true: Optional[np.ndarray] = None,
-    fallback_y_pred: Optional[np.ndarray] = None,
-    fallback_df: Optional[pd.DataFrame] = None,
-) -> Dict[str, Optional[float]]:
-    """Evaluates validation MAE across orthogonal regimes: dry vs rain and peak vs offpeak."""
-    res: Dict[str, Optional[float]] = {
-        "val_mae_dry": None,
-        "val_mae_rain": None,
-        "val_mae_peak": None,
-        "val_mae_offpeak": None,
+    eval_df: pd.DataFrame,
+    sample_weight: Optional[np.ndarray] = None,
+) -> Dict[str, float]:
+    """Evaluates hold-out test MAE across orthogonal regimes: dry vs rain and peak vs offpeak.
+
+    Returns NaN when a regime has 0 test observations (never falls back to validation split).
+    """
+    res: Dict[str, float] = {
+        "test_mae_dry": np.nan,
+        "test_mae_rain": np.nan,
+        "test_mae_peak": np.nan,
+        "test_mae_offpeak": np.nan,
     }
     if len(y_true) == 0:
         return res
 
-    if "precipitation_mm" in val_df.columns:
-        rain_mask = (val_df["precipitation_mm"] > 0).to_numpy()
-        if rain_mask.sum() > 0:
-            res["val_mae_rain"] = round(float(np.mean(np.abs(y_true[rain_mask] - y_pred[rain_mask]))), 2)
-        if (~rain_mask).sum() > 0:
-            res["val_mae_dry"] = round(float(np.mean(np.abs(y_true[~rain_mask] - y_pred[~rain_mask]))), 2)
-        elif fallback_df is not None and fallback_y_true is not None and fallback_y_pred is not None and "precipitation_mm" in fallback_df.columns:
-            fb_rain = (fallback_df["precipitation_mm"] > 0).to_numpy()
-            if (~fb_rain).sum() > 0:
-                res["val_mae_dry"] = round(float(np.mean(np.abs(fallback_y_true[~fb_rain] - fallback_y_pred[~fb_rain]))), 2)
+    abs_err = np.abs(np.asarray(y_true, dtype=np.float64) - np.asarray(y_pred, dtype=np.float64))
+    w = np.asarray(sample_weight, dtype=np.float64) if sample_weight is not None else None
+    use_w = w is not None and len(w) == len(abs_err) and not np.allclose(w, w[0], rtol=1e-7, atol=1e-9)
 
-    if "is_peak_hour" in val_df.columns:
-        peak_mask = (val_df["is_peak_hour"] == 1).to_numpy()
-        if peak_mask.sum() > 0:
-            res["val_mae_peak"] = round(float(np.mean(np.abs(y_true[peak_mask] - y_pred[peak_mask]))), 2)
-        if (~peak_mask).sum() > 0:
-            res["val_mae_offpeak"] = round(float(np.mean(np.abs(y_true[~peak_mask] - y_pred[~peak_mask]))), 2)
-        elif fallback_df is not None and fallback_y_true is not None and fallback_y_pred is not None and "is_peak_hour" in fallback_df.columns:
-            fb_peak = (fallback_df["is_peak_hour"] == 1).to_numpy()
-            if res["val_mae_peak"] is None and fb_peak.sum() > 0:
-                res["val_mae_peak"] = round(float(np.mean(np.abs(fallback_y_true[fb_peak] - fallback_y_pred[fb_peak]))), 2)
-            if res["val_mae_offpeak"] is None and (~fb_peak).sum() > 0:
-                res["val_mae_offpeak"] = round(float(np.mean(np.abs(fallback_y_true[~fb_peak] - fallback_y_pred[~fb_peak]))), 2)
+    def _masked_mae(mask: np.ndarray) -> float:
+        if mask.sum() == 0:
+            return np.nan
+        if use_w and w is not None:
+            w_sub = w[mask]
+            w_sum = float(np.sum(w_sub))
+            if w_sum > 0:
+                return round(float(np.sum(w_sub * abs_err[mask]) / w_sum), 2)
+        return round(float(np.mean(abs_err[mask])), 2)
+
+    if "precipitation_mm" in eval_df.columns:
+        rain_mask = (eval_df["precipitation_mm"] > 0).to_numpy()
+        res["test_mae_rain"] = _masked_mae(rain_mask)
+        res["test_mae_dry"] = _masked_mae(~rain_mask)
+
+    if "is_peak_hour" in eval_df.columns:
+        peak_mask = (eval_df["is_peak_hour"] == 1).to_numpy()
+        res["test_mae_peak"] = _masked_mae(peak_mask)
+        res["test_mae_offpeak"] = _masked_mae(~peak_mask)
 
     return res
 
@@ -152,106 +153,102 @@ def run_benchmark(
 
     # Primary hold-out evaluation partition (unseen test partition)
     eval_df = test_df if (test_df is not None and len(test_df) > 0) else val_df
-    logger.info(f"Evaluating benchmark models on hold-out partition ({len(eval_df):,} records, target={target_col})...")
+    logger.info(f"Evaluating benchmark models on hold-out test partition ({len(eval_df):,} records, target={target_col})...")
 
-    has_val_fallback = val_df is not None and len(val_df) > 0 and eval_df is not val_df
-    val_y_true = val_df[target_col].to_numpy() if has_val_fallback else None
+    eval_weights = None
+    if "inverse_sampling_weight" in eval_df.columns:
+        w_arr = eval_df["inverse_sampling_weight"].to_numpy(dtype=np.float64)
+        if len(w_arr) > 0 and not np.allclose(w_arr, w_arr[0], rtol=1e-7, atol=1e-9):
+            eval_weights = w_arr
+
+    eval_y_true = eval_df[target_col].to_numpy()
 
     # 1. TWFE Panel Regression Baseline
     logger.info("Training TWFE baseline model...")
     twfe = TWFEBaselineModel(target_col=target_col, entity_col="route_id", time_col="hour_of_day")
     twfe.fit(train_df, valid_features)
     twfe_preds = twfe.predict(eval_df)
-    twfe_val_preds = twfe.predict(val_df) if has_val_fallback else None
-    twfe_metrics = compute_regression_metrics(eval_df[target_col], twfe_preds, prefix="val_")
-    twfe_regimes = compute_regime_metrics(
-        eval_df[target_col].to_numpy(),
-        twfe_preds,
-        eval_df,
-        fallback_y_true=val_y_true,
-        fallback_y_pred=twfe_val_preds,
-        fallback_df=val_df if has_val_fallback else None,
+    twfe_metrics = compute_regression_metrics(
+        eval_y_true, twfe_preds, prefix="test_", sample_weight=eval_weights
     )
-    del twfe, twfe_preds, twfe_val_preds
+    twfe_regimes = compute_regime_metrics(
+        eval_y_true, twfe_preds, eval_df, sample_weight=eval_weights
+    )
+    del twfe, twfe_preds
     gc.collect()
 
     # 2. LightGBM Non-Linear Regressor
     logger.info(f"Training LightGBM regressor (objective={objective})...")
     lgb_gbm = GradientBoostingBenchmark(target_col=target_col, model_type="lightgbm", objective=objective)
-    lgb_metrics = lgb_gbm.train(
+    lgb_gbm.train(
         train_df, val_df, valid_features, n_estimators=200, learning_rate=0.05
     )
     lgb_preds = lgb_gbm.predict(eval_df)
-    lgb_val_preds = lgb_gbm.predict(val_df) if has_val_fallback else None
-    lgb_test_metrics = compute_regression_metrics(eval_df[target_col], lgb_preds, prefix="val_")
-    lgb_regimes = compute_regime_metrics(
-        eval_df[target_col].to_numpy(),
-        lgb_preds,
-        eval_df,
-        fallback_y_true=val_y_true,
-        fallback_y_pred=lgb_val_preds,
-        fallback_df=val_df if has_val_fallback else None,
+    lgb_test_metrics = compute_regression_metrics(
+        eval_y_true, lgb_preds, prefix="test_", sample_weight=eval_weights
     )
-    del lgb_gbm, lgb_preds, lgb_val_preds
+    lgb_regimes = compute_regime_metrics(
+        eval_y_true, lgb_preds, eval_df, sample_weight=eval_weights
+    )
+    del lgb_gbm, lgb_preds
     gc.collect()
 
     # 3. CatBoost Non-Linear Regressor
     logger.info(f"Training CatBoost regressor (objective={objective})...")
     cb_gbm = GradientBoostingBenchmark(target_col=target_col, model_type="catboost", objective=objective)
-    cb_metrics = cb_gbm.train(
+    cb_gbm.train(
         train_df, val_df, valid_features, n_estimators=200, learning_rate=0.05
     )
     cb_preds = cb_gbm.predict(eval_df)
-    cb_val_preds = cb_gbm.predict(val_df) if has_val_fallback else None
-    cb_test_metrics = compute_regression_metrics(eval_df[target_col], cb_preds, prefix="val_")
-    cb_regimes = compute_regime_metrics(
-        eval_df[target_col].to_numpy(),
-        cb_preds,
-        eval_df,
-        fallback_y_true=val_y_true,
-        fallback_y_pred=cb_val_preds,
-        fallback_df=val_df if has_val_fallback else None,
+    cb_test_metrics = compute_regression_metrics(
+        eval_y_true, cb_preds, prefix="test_", sample_weight=eval_weights
     )
-    del cb_gbm, cb_preds, cb_val_preds, train_df, val_df, test_df
+    cb_regimes = compute_regime_metrics(
+        eval_y_true, cb_preds, eval_df, sample_weight=eval_weights
+    )
+    del cb_gbm, cb_preds, train_df, val_df, test_df
     gc.collect()
 
     benchmark_summary = pd.DataFrame(
         [
             {
                 "model": "TWFE Panel Regression",
-                "val_mae": twfe_metrics.get("val_mae"),
-                "val_rmse": twfe_metrics.get("val_rmse"),
-                "val_medae": twfe_metrics.get("val_medae"),
-                "val_wape": twfe_metrics.get("val_wape"),
-                "val_r2": twfe_metrics.get("val_r2"),
-                "val_mae_dry": twfe_regimes.get("val_mae_dry"),
-                "val_mae_rain": twfe_regimes.get("val_mae_rain"),
-                "val_mae_peak": twfe_regimes.get("val_mae_peak"),
-                "val_mae_offpeak": twfe_regimes.get("val_mae_offpeak"),
+                "test_mae": twfe_metrics.get("test_mae"),
+                "test_rmse": twfe_metrics.get("test_rmse"),
+                "test_medae": twfe_metrics.get("test_medae"),
+                "test_p95_error": twfe_metrics.get("test_p95_error"),
+                "test_wape": twfe_metrics.get("test_wape"),
+                "test_r2": twfe_metrics.get("test_r2"),
+                "test_mae_dry": twfe_regimes.get("test_mae_dry"),
+                "test_mae_rain": twfe_regimes.get("test_mae_rain"),
+                "test_mae_peak": twfe_regimes.get("test_mae_peak"),
+                "test_mae_offpeak": twfe_regimes.get("test_mae_offpeak"),
             },
             {
                 "model": "LightGBM Regressor",
-                "val_mae": lgb_test_metrics.get("val_mae"),
-                "val_rmse": lgb_test_metrics.get("val_rmse"),
-                "val_medae": lgb_test_metrics.get("val_medae"),
-                "val_wape": lgb_test_metrics.get("val_wape"),
-                "val_r2": lgb_test_metrics.get("val_r2"),
-                "val_mae_dry": lgb_regimes.get("val_mae_dry"),
-                "val_mae_rain": lgb_regimes.get("val_mae_rain"),
-                "val_mae_peak": lgb_regimes.get("val_mae_peak"),
-                "val_mae_offpeak": lgb_regimes.get("val_mae_offpeak"),
+                "test_mae": lgb_test_metrics.get("test_mae"),
+                "test_rmse": lgb_test_metrics.get("test_rmse"),
+                "test_medae": lgb_test_metrics.get("test_medae"),
+                "test_p95_error": lgb_test_metrics.get("test_p95_error"),
+                "test_wape": lgb_test_metrics.get("test_wape"),
+                "test_r2": lgb_test_metrics.get("test_r2"),
+                "test_mae_dry": lgb_regimes.get("test_mae_dry"),
+                "test_mae_rain": lgb_regimes.get("test_mae_rain"),
+                "test_mae_peak": lgb_regimes.get("test_mae_peak"),
+                "test_mae_offpeak": lgb_regimes.get("test_mae_offpeak"),
             },
             {
                 "model": "CatBoost Regressor",
-                "val_mae": cb_test_metrics.get("val_mae"),
-                "val_rmse": cb_test_metrics.get("val_rmse"),
-                "val_medae": cb_test_metrics.get("val_medae"),
-                "val_wape": cb_test_metrics.get("val_wape"),
-                "val_r2": cb_test_metrics.get("val_r2"),
-                "val_mae_dry": cb_regimes.get("val_mae_dry"),
-                "val_mae_rain": cb_regimes.get("val_mae_rain"),
-                "val_mae_peak": cb_regimes.get("val_mae_peak"),
-                "val_mae_offpeak": cb_regimes.get("val_mae_offpeak"),
+                "test_mae": cb_test_metrics.get("test_mae"),
+                "test_rmse": cb_test_metrics.get("test_rmse"),
+                "test_medae": cb_test_metrics.get("test_medae"),
+                "test_p95_error": cb_test_metrics.get("test_p95_error"),
+                "test_wape": cb_test_metrics.get("test_wape"),
+                "test_r2": cb_test_metrics.get("test_r2"),
+                "test_mae_dry": cb_regimes.get("test_mae_dry"),
+                "test_mae_rain": cb_regimes.get("test_mae_rain"),
+                "test_mae_peak": cb_regimes.get("test_mae_peak"),
+                "test_mae_offpeak": cb_regimes.get("test_mae_offpeak"),
             },
         ]
     )

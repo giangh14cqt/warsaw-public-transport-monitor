@@ -71,17 +71,76 @@ class FeatureMartAssembler:
                 logger.warning(f"Could not auto-generate stop interchanges: {e}")
         has_hub = os.path.exists(hub_path)
 
-        weather_subquery = (
-            f"""
-            WITH hourly_agg AS (
+        if has_weather:
+            con = duckdb.connect()
+            try:
+                w_cols = [
+                    c[0]
+                    for c in con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet('{weather_parquet_path}') LIMIT 1"
+                    ).fetchall()
+                ]
+                has_w_source = "source" in w_cols
+                has_w_unit = "wind_speed_unit" in w_cols
+                has_w_pressure = "pressure_hpa" in w_cols
+                has_w_station_id = "station_id" in w_cols
+            except Exception:
+                has_w_source = False
+                has_w_unit = False
+                has_w_pressure = False
+                has_w_station_id = False
+            finally:
+                con.close()
+
+            if has_w_source:
+                src_prio_expr = "CASE WHEN source IN ('imgw_live', 'imgw_synop') THEN 2 ELSE 1 END"
+            elif has_w_pressure and has_w_station_id:
+                src_prio_expr = "CASE WHEN NOT (pressure_hpa = 1013.25 AND CAST(station_id AS VARCHAR) = '352200375') THEN 2 ELSE 1 END"
+            else:
+                src_prio_expr = "1"
+
+            if has_w_unit:
+                wind_expr = (
+                    "CASE WHEN wind_speed_unit = 'ms' THEN wind_speed_ms "
+                    "ELSE wind_speed_ms / 3.6 END"
+                )
+            elif has_w_pressure and has_w_station_id:
+                # Legacy Open-Meteo archive rows (station_id=352200375, dummy pressure 1013.25) were stored in km/h
+                wind_expr = (
+                    "CASE WHEN pressure_hpa = 1013.25 AND CAST(station_id AS VARCHAR) = '352200375' "
+                    "THEN wind_speed_ms / 3.6 ELSE wind_speed_ms END"
+                )
+            else:
+                wind_expr = "wind_speed_ms"
+
+            weather_subquery = f"""
+            WITH weather_norm AS (
                 SELECT
                     date_trunc('hour', timestamp) AS timestamp,
+                    temperature_c,
+                    precipitation_mm,
+                    {wind_expr} AS wind_speed_ms,
+                    relative_humidity,
+                    freezing_rain_flag,
+                    {src_prio_expr} AS _src_prio
+                FROM read_parquet('{weather_parquet_path}')
+            ),
+            weather_best_prio AS (
+                SELECT
+                    *,
+                    MAX(_src_prio) OVER (PARTITION BY timestamp) AS _max_prio
+                FROM weather_norm
+            ),
+            hourly_agg AS (
+                SELECT
+                    timestamp,
                     AVG(temperature_c) AS temperature_c,
                     MAX(precipitation_mm) AS precipitation_mm,
                     AVG(wind_speed_ms) AS wind_speed_ms,
                     AVG(relative_humidity) AS relative_humidity,
                     BOOL_OR(freezing_rain_flag) AS freezing_rain_flag
-                FROM read_parquet('{weather_parquet_path}')
+                FROM weather_best_prio
+                WHERE _src_prio = _max_prio
                 GROUP BY 1
             )
             SELECT
@@ -95,15 +154,25 @@ class FeatureMartAssembler:
                     WHEN precipitation_mm <= 1.5 THEN 2
                     ELSE 3
                 END AS rain_intensity_category,
-                COALESCE(LAG(precipitation_mm, 1) OVER (ORDER BY timestamp), 0.0) AS precip_lag_1h,
-                COALESCE(SUM(precipitation_mm) OVER (ORDER BY timestamp ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), precipitation_mm) AS precip_3h_cumulative,
+                CASE
+                    WHEN date_diff('hour', LAG(timestamp, 1) OVER (ORDER BY timestamp), timestamp) = 1
+                    THEN COALESCE(LAG(precipitation_mm, 1) OVER (ORDER BY timestamp), 0.0)
+                    ELSE 0.0
+                END AS precip_lag_1h,
+                COALESCE(
+                    SUM(precipitation_mm) OVER (
+                        ORDER BY timestamp
+                        RANGE BETWEEN INTERVAL '2' HOUR PRECEDING AND CURRENT ROW
+                    ),
+                    precipitation_mm
+                ) AS precip_3h_cumulative,
                 wind_speed_ms,
                 relative_humidity,
                 freezing_rain_flag
             FROM hourly_agg
             """
-            if has_weather
-            else """
+        else:
+            weather_subquery = """
                 SELECT
                     NULL::TIMESTAMP AS timestamp,
                     11.3::DOUBLE AS temperature_c,
@@ -117,7 +186,6 @@ class FeatureMartAssembler:
                     false::BOOLEAN AS freezing_rain_flag
                 WHERE 1=0
             """
-        )
 
         if has_osm:
             con = duckdb.connect()
@@ -241,7 +309,7 @@ class FeatureMartAssembler:
         )
 
         terminal_filter_clause = (
-            "AND (is_terminal_stop = false OR max_seq <= min_seq + 1)"
+            "AND is_terminal_stop = false"
             if exclude_terminals
             else ""
         )
@@ -282,6 +350,12 @@ class FeatureMartAssembler:
                 WHERE event_type IN ('STOPPED', 'PASSED')
                    AND actual_arrival_utc IS NOT NULL
                    AND ABS(arrival_delay_seconds) <= {max_delay_seconds}
+                   -- Exclude unresolved autumn DST fall-back +/-3600s fold glitches on 2026-10-25 02:00-02:59
+                   AND NOT (
+                       timezone('Europe/Warsaw', to_timestamp(actual_arrival_utc)) >= TIMESTAMP '2026-10-25 02:00:00'
+                       AND timezone('Europe/Warsaw', to_timestamp(actual_arrival_utc)) < TIMESTAMP '2026-10-25 03:00:00'
+                       AND ABS(arrival_delay_seconds) > 2400
+                   )
                    {date_filter_clause}
                 {limit_clause}
             ),
@@ -293,9 +367,11 @@ class FeatureMartAssembler:
                     LAG(arrival_delay_seconds) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS raw_prev_stop_delay,
                     LAG(COALESCE(departure_delay_seconds, arrival_delay_seconds)) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_departure_delay,
                     LAG(arrival_delay_seconds, 2) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev2_stop_delay,
+                    LAG(actual_arrival_utc) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_actual_arr,
                     LAG(actual_departure_utc) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_actual_dep,
                     LAG(scheduled_arrival_utc) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_sched_arr,
                     LAG(scheduled_departure_utc) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_sched_dep,
+                    LAG(dwell_seconds) OVER (PARTITION BY trip_instance_key ORDER BY stop_sequence) AS prev_dwell_seconds,
                     MAX(stop_sequence) OVER (PARTITION BY trip_instance_key) AS max_seq,
                     MIN(stop_sequence) OVER (PARTITION BY trip_instance_key) AS min_seq
                 FROM raw_stops
@@ -316,16 +392,14 @@ class FeatureMartAssembler:
                     arrival_delay_seconds,
                     departure_delay_seconds,
                     dwell_seconds,
+                    prev_dwell_seconds,
                     zbk_forecast_delay_s,
                     forecast_error_s,
                     confidence,
-                    CASE
-                        WHEN prev_stop_seq = min_seq AND raw_prev_stop_delay < -60
-                        THEN GREATEST(COALESCE(prev_departure_delay, raw_prev_stop_delay), -60)
-                        ELSE raw_prev_stop_delay
-                    END AS prev_stop_delay,
+                    raw_prev_stop_delay AS prev_stop_delay,
                     prev_departure_delay,
                     prev2_stop_delay,
+                    prev_actual_arr,
                     prev_actual_dep,
                     prev_sched_arr,
                     prev_sched_dep,
@@ -340,15 +414,23 @@ class FeatureMartAssembler:
                     CASE WHEN EXTRACT(hour FROM timezone('Europe/Warsaw', to_timestamp(actual_arrival_utc))) BETWEEN 7 AND 9 THEN 1 ELSE 0 END AS is_morning_peak,
                     CASE WHEN EXTRACT(hour FROM timezone('Europe/Warsaw', to_timestamp(actual_arrival_utc))) BETWEEN 16 AND 18 THEN 1 ELSE 0 END AS is_evening_peak,
                     CASE
+                        -- Origin-leaving links: always subtract departure delay to eliminate origin loop layover & artificial clamping
+                        WHEN prev_stop_seq = min_seq AND prev_departure_delay IS NOT NULL
+                        THEN CAST(arrival_delay_seconds - prev_departure_delay AS DOUBLE)
                         WHEN prev_sched_dep IS NOT NULL AND prev_sched_arr IS NOT NULL AND prev_sched_dep > prev_sched_arr
                              AND prev_departure_delay IS NOT NULL
                         THEN CAST(arrival_delay_seconds - prev_departure_delay AS DOUBLE)
-                        WHEN prev_stop_seq = min_seq AND raw_prev_stop_delay < -60
-                        THEN CAST(arrival_delay_seconds - GREATEST(COALESCE(prev_departure_delay, raw_prev_stop_delay), -60) AS DOUBLE)
                         WHEN raw_prev_stop_delay IS NOT NULL
                         THEN CAST(arrival_delay_seconds - raw_prev_stop_delay AS DOUBLE)
                         ELSE 0.0
                     END AS delta_t_run,
+                    CASE
+                        WHEN prev_departure_delay IS NOT NULL
+                        THEN CAST(arrival_delay_seconds - prev_departure_delay AS DOUBLE)
+                        WHEN raw_prev_stop_delay IS NOT NULL
+                        THEN CAST(arrival_delay_seconds - raw_prev_stop_delay AS DOUBLE)
+                        ELSE 0.0
+                    END AS delta_t_run_pure,
                     (departure_delay_seconds - arrival_delay_seconds) AS delta_t_dwell,
                     CASE
                         WHEN prev_actual_dep IS NOT NULL AND actual_arrival_utc > prev_actual_dep
@@ -374,14 +456,14 @@ class FeatureMartAssembler:
             with_headway_raw AS (
                 SELECT
                     *,
-                    -- Causal upstream departure headway (time gap behind preceding vehicle leaving stop s-1 on same service date)
-                    (prev_actual_dep - LAG(prev_actual_dep) OVER (
+                    -- Strictly causal upstream ARRIVAL headway at stop s-1 (decoupled from s-1 dwell time)
+                    (prev_actual_arr - LAG(prev_actual_arr) OVER (
                         PARTITION BY start_date, route_id, prev_stop_id
-                        ORDER BY prev_actual_dep, trip_id, stop_sequence
+                        ORDER BY prev_actual_arr, trip_id, stop_sequence
                     )) AS raw_headway_actual_s,
-                    (prev_sched_dep - LAG(prev_sched_dep) OVER (
+                    (prev_sched_arr - LAG(prev_sched_arr) OVER (
                         PARTITION BY start_date, route_id, prev_stop_id
-                        ORDER BY prev_sched_dep, trip_id, stop_sequence
+                        ORDER BY prev_sched_arr, trip_id, stop_sequence
                     )) AS raw_headway_sched_s
                 FROM trajectories
             ),
@@ -393,7 +475,7 @@ class FeatureMartAssembler:
                         ELSE NULL
                     END AS headway_actual_s,
                     CASE
-                        WHEN prev_sched_dep > 100000000 AND raw_headway_sched_s BETWEEN 30 AND 3600 THEN raw_headway_sched_s
+                        WHEN prev_sched_arr > 100000000 AND raw_headway_sched_s BETWEEN 30 AND 3600 THEN raw_headway_sched_s
                         ELSE NULL
                     END AS headway_sched_s
                 FROM with_headway_raw
@@ -401,26 +483,6 @@ class FeatureMartAssembler:
                   AND stop_sequence = prev_stop_seq + 1
                   {terminal_filter_clause}
                   AND ABS(delta_t_run) <= 600
-            ),
-            v_need_med_keys AS (
-                SELECT DISTINCT start_date, route_id, prev_stop_id, hour_of_day
-                FROM with_headway
-                WHERE headway_actual_s IS NOT NULL AND headway_sched_s IS NULL
-            ),
-            v_headway_med AS (
-                SELECT
-                    w.start_date,
-                    w.route_id,
-                    w.prev_stop_id,
-                    w.hour_of_day,
-                    MEDIAN(w.headway_actual_s) AS med_headway_s
-                FROM with_headway w
-                SEMI JOIN v_need_med_keys k
-                  ON w.start_date = k.start_date
-                 AND w.route_id = k.route_id
-                 AND w.prev_stop_id = k.prev_stop_id
-                 AND w.hour_of_day = k.hour_of_day
-                GROUP BY w.start_date, w.route_id, w.prev_stop_id, w.hour_of_day
             ),
             v_weather AS ({weather_subquery}),
             v_osm_raw AS ({osm_subquery}),
@@ -443,6 +505,7 @@ class FeatureMartAssembler:
                 QUALIFY ROW_NUMBER() OVER (PARTITION BY join_stop_id ORDER BY prio DESC) = 1
             )
             SELECT
+                t.start_date AS service_date,
                 t.trip_id,
                 t.route_id,
                 t.vehicle_id,
@@ -453,12 +516,14 @@ class FeatureMartAssembler:
                 t.arrival_delay_seconds,
                 t.departure_delay_seconds,
                 t.dwell_seconds,
+                t.prev_dwell_seconds,
                 t.zbk_forecast_delay_s,
                 t.forecast_error_s,
                 t.confidence,
                 t.prev_stop_delay,
                 t.prev2_stop_delay,
                 t.delta_t_run,
+                t.delta_t_run_pure,
                 t.delta_t_dwell,
                 t.observed_run_time_s,
                 t.trip_progress,
@@ -478,12 +543,8 @@ class FeatureMartAssembler:
                 COALESCE(cal.is_public_holiday, 0) AS is_public_holiday,
                 t.headway_actual_s,
                 CASE
-                    WHEN t.headway_actual_s IS NOT NULL
-                    THEN CAST(COALESCE(
-                        t.headway_actual_s - t.headway_sched_s,
-                        t.headway_actual_s - hm.med_headway_s,
-                        0.0
-                    ) AS DOUBLE)
+                    WHEN t.headway_actual_s IS NOT NULL AND t.headway_sched_s IS NOT NULL
+                    THEN CAST(t.headway_actual_s - t.headway_sched_s AS DOUBLE)
                     ELSE NULL
                 END AS headway_deviation,
                 COALESCE(hub.interchange_line_count, 1) AS interchange_line_count,
@@ -498,20 +559,15 @@ class FeatureMartAssembler:
                 COALESCE(w.relative_humidity, 75.0) AS relative_humidity,
                 COALESCE(w.freezing_rain_flag, false) AS freezing_rain_flag,
                 osm.corridor_name,
+                CASE WHEN osm.join_curr IS NOT NULL THEN 1 ELSE 0 END AS osm_matched,
                 COALESCE(osm.segment_length_meters, 500.0) AS segment_length_meters,
                 COALESCE(osm.actual_path_length_meters, osm.segment_length_meters, 500.0) AS actual_path_length_meters,
                 COALESCE(osm.tortuosity_ratio, 1.0) AS tortuosity_ratio,
                 COALESCE(osm.signalized_intersection_count, 2) AS signalized_intersection_count,
                 COALESCE(osm.is_dedicated_right_of_way, CASE WHEN t.is_tram = 1 THEN true ELSE false END) AS is_dedicated_right_of_way,
-                COALESCE(osm.lane_capacity, 3) AS lane_capacity,
+                COALESCE(osm.lane_capacity, 2) AS lane_capacity,
                 CASE WHEN osm.corridor_name IS NOT NULL THEN 1 ELSE 0 END AS is_study_corridor
             FROM with_headway t
-            LEFT JOIN v_headway_med hm ON (
-                t.start_date = hm.start_date
-                AND t.route_id = hm.route_id
-                AND t.prev_stop_id = hm.prev_stop_id
-                AND t.hour_of_day = hm.hour_of_day
-            )
             LEFT JOIN v_weather w ON t.timestamp_bucket = w.timestamp::TIMESTAMP
             LEFT JOIN v_osm osm ON (
                 t.prev_stop_id = osm.join_prev AND t.stop_id = osm.join_curr

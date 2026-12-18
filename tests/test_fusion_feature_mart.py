@@ -377,6 +377,106 @@ class TestFeatureMartAssembler(unittest.TestCase):
         summary = self.assembler.get_summary(res_path)
         self.assertEqual(summary["total_observations"], 2)
         self.assertEqual(summary["avg_dwell_seconds"], 20.0)
+        # Verify new scientific columns persisted
+        self.assertEqual(row["service_date"], "2026-10-18")
+        self.assertEqual(row["delta_t_run_pure"], 15.0)
+        self.assertEqual(row["prev_dwell_seconds"], 25)
+        self.assertEqual(row["osm_matched"], 1)
+
+    def test_historian_fixes_terminal_headway_weather_and_dst(self):
+        """
+        Verifies Track B fixes:
+        1. 2-stop terminal trips are excluded when exclude_terminals=True.
+        2. Origin-leaving link (stop_sequence=1) subtracts prev_departure_delay (no -60s clamp).
+        3. Causal arrival headway (prev_actual_arr) decouples headway from prev_dwell.
+        4. Weather gap-safe 1h lag / 3h RANGE window & km/h -> m/s conversion.
+        5. DST fall-back +/-3600s glitch on 2026-10-25 02:xx is excluded.
+        """
+        gold_dir = os.path.join(self.test_dir.name, "historian", "gold", "stop_events", "date=2026-10-25")
+        os.makedirs(gold_dir, exist_ok=True)
+        gold_parquet = os.path.join(gold_dir, "stop_events.parquet")
+
+        # 2026-10-20 08:00:00 CEST = 2026-10-20 06:00:00 UTC = 1792476000
+        t0 = 1792476000
+        # 2026-10-25 01:30:00 UTC = 2026-10-25 02:30:00 CET (repeated DST hour)
+        t_dst = int(pd.Timestamp("2026-10-25 01:30:00", tz="UTC").timestamp())
+
+        rows = [
+            # Trip A (3 stops): origin early arrival (-120s), departs on time (0s) after 120s layover
+            {"service_date": "2026-10-20", "trip_id": "TA", "route_id": "190", "brigade": "1", "vehicle_number": "1", "vehicle_type": "bus",
+             "stop_sequence": 0, "stop_id": "1001", "stop_name": "S0", "scheduled_arrival_utc": t0, "scheduled_departure_utc": t0,
+             "actual_arrival_utc": t0 - 120, "actual_departure_utc": t0, "arrival_delay_seconds": -120, "departure_delay_seconds": 0,
+             "dwell_seconds": 120, "zbk_forecast_delay_s": 0, "forecast_error_s": 0, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            {"service_date": "2026-10-20", "trip_id": "TA", "route_id": "190", "brigade": "1", "vehicle_number": "1", "vehicle_type": "bus",
+             "stop_sequence": 1, "stop_id": "1002", "stop_name": "S1", "scheduled_arrival_utc": t0 + 120, "scheduled_departure_utc": t0 + 120,
+             "actual_arrival_utc": t0 + 130, "actual_departure_utc": t0 + 160, "arrival_delay_seconds": 10, "departure_delay_seconds": 40,
+             "dwell_seconds": 30, "zbk_forecast_delay_s": 10, "forecast_error_s": 0, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            {"service_date": "2026-10-20", "trip_id": "TA", "route_id": "190", "brigade": "1", "vehicle_number": "1", "vehicle_type": "bus",
+             "stop_sequence": 2, "stop_id": "1003", "stop_name": "S2", "scheduled_arrival_utc": t0 + 240, "scheduled_departure_utc": t0 + 240,
+             "actual_arrival_utc": t0 + 260, "actual_departure_utc": t0 + 280, "arrival_delay_seconds": 20, "departure_delay_seconds": 40,
+             "dwell_seconds": 20, "zbk_forecast_delay_s": 20, "forecast_error_s": 0, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            # Trip B (2-stop truncated trip): must be excluded when exclude_terminals=True
+            {"service_date": "2026-10-20", "trip_id": "TB_2STOP", "route_id": "190", "brigade": "2", "vehicle_number": "2", "vehicle_type": "bus",
+             "stop_sequence": 0, "stop_id": "1001", "stop_name": "S0", "scheduled_arrival_utc": t0 + 600, "scheduled_departure_utc": t0 + 600,
+             "actual_arrival_utc": t0 + 600, "actual_departure_utc": t0 + 600, "arrival_delay_seconds": 0, "departure_delay_seconds": 0,
+             "dwell_seconds": 0, "zbk_forecast_delay_s": 0, "forecast_error_s": 0, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            {"service_date": "2026-10-20", "trip_id": "TB_2STOP", "route_id": "190", "brigade": "2", "vehicle_number": "2", "vehicle_type": "bus",
+             "stop_sequence": 1, "stop_id": "1002", "stop_name": "S1", "scheduled_arrival_utc": t0 + 720, "scheduled_departure_utc": t0 + 720,
+             "actual_arrival_utc": t0 + 725, "actual_departure_utc": t0 + 725, "arrival_delay_seconds": 5, "departure_delay_seconds": 5,
+             "dwell_seconds": 0, "zbk_forecast_delay_s": 5, "forecast_error_s": 0, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            # DST fold glitch trip on 2026-10-25 02:30 CET with +3620s delay
+            {"service_date": "2026-10-24", "trip_id": "TDST", "route_id": "N01", "brigade": "1", "vehicle_number": "3", "vehicle_type": "bus",
+             "stop_sequence": 0, "stop_id": "1001", "stop_name": "S0", "scheduled_arrival_utc": t_dst - 3620, "scheduled_departure_utc": t_dst - 3620,
+             "actual_arrival_utc": t_dst, "actual_departure_utc": t_dst + 10, "arrival_delay_seconds": 3620, "departure_delay_seconds": 3630,
+             "dwell_seconds": 10, "zbk_forecast_delay_s": 20, "forecast_error_s": 3600, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            {"service_date": "2026-10-24", "trip_id": "TDST", "route_id": "N01", "brigade": "1", "vehicle_number": "3", "vehicle_type": "bus",
+             "stop_sequence": 1, "stop_id": "1002", "stop_name": "S1", "scheduled_arrival_utc": t_dst + 120 - 3620, "scheduled_departure_utc": t_dst + 120 - 3620,
+             "actual_arrival_utc": t_dst + 125, "actual_departure_utc": t_dst + 135, "arrival_delay_seconds": 3625, "departure_delay_seconds": 3635,
+             "dwell_seconds": 10, "zbk_forecast_delay_s": 25, "forecast_error_s": 3600, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+            {"service_date": "2026-10-24", "trip_id": "TDST", "route_id": "N01", "brigade": "1", "vehicle_number": "3", "vehicle_type": "bus",
+             "stop_sequence": 2, "stop_id": "1003", "stop_name": "S2", "scheduled_arrival_utc": t_dst + 240 - 3620, "scheduled_departure_utc": t_dst + 240 - 3620,
+             "actual_arrival_utc": t_dst + 250, "actual_departure_utc": t_dst + 260, "arrival_delay_seconds": 3630, "departure_delay_seconds": 3640,
+             "dwell_seconds": 10, "zbk_forecast_delay_s": 30, "forecast_error_s": 3600, "event_type": "STOPPED", "confidence": "HIGH", "min_distance_to_stop_m": 2.0},
+        ]
+        pd.DataFrame(rows).to_parquet(gold_parquet, index=False)
+
+        # Weather with a 48h gap AND legacy Open-Meteo km/h wind speed (18.0 km/h -> 5.0 m/s)
+        w_gap_parquet = os.path.join(self.test_dir.name, "weather_gap.parquet")
+        pd.DataFrame(
+            [
+                {"station_id": "352200375", "station_name": "WARSZAWA", "timestamp": pd.Timestamp("2026-10-18 08:00:00"),
+                 "timestamp_bucket": pd.Timestamp("2026-10-18 08:00:00"), "temperature_c": 10.0, "relative_humidity": 80.0,
+                 "precipitation_mm": 5.0, "wind_speed_ms": 18.0, "pressure_hpa": 1013.25, "freezing_rain_flag": False},
+                {"station_id": "352200375", "station_name": "WARSZAWA", "timestamp": pd.Timestamp("2026-10-20 08:00:00"),
+                 "timestamp_bucket": pd.Timestamp("2026-10-20 08:00:00"), "temperature_c": 9.0, "relative_humidity": 70.0,
+                 "precipitation_mm": 0.0, "wind_speed_ms": 18.0, "pressure_hpa": 1013.25, "freezing_rain_flag": False},
+            ]
+        ).to_parquet(w_gap_parquet, index=False)
+
+        out_p = os.path.join(self.test_dir.name, "obs_fixes.parquet")
+        self.assembler.assemble_mart(
+            raw_pattern=gold_parquet,
+            weather_parquet_path=w_gap_parquet,
+            osm_parquet_path=self.mock_osm_parquet,
+            output_parquet=out_p,
+            exclude_terminals=True,
+            datasource="historian",
+        )
+        df = pd.read_parquet(out_p)
+        # Only TA stop 1 should survive (TB_2STOP terminal dropped, TDST DST glitch dropped)
+        self.assertEqual(len(df), 1)
+        r = df.iloc[0]
+        self.assertEqual(r["trip_id"], "TA")
+        self.assertEqual(r["stop_sequence"], 1)
+        self.assertFalse(r["is_terminal_stop"])
+        # Origin link subtracts departure_delay (0), NOT clamped arrival_delay (-60): 10 - 0 = 10.0
+        self.assertEqual(r["delta_t_run"], 10.0)
+        self.assertEqual(r["delta_t_run_pure"], 10.0)
+        # Weather gap must NOT leak 5.0mm from 48h ago into precip_lag_1h or precip_3h_cumulative
+        self.assertEqual(r["precip_lag_1h"], 0.0)
+        self.assertEqual(r["precip_3h_cumulative"], 0.0)
+        # Legacy Open-Meteo 18.0 km/h converted to 5.0 m/s
+        self.assertAlmostEqual(r["wind_speed_ms"], 5.0, places=3)
 
 
 if __name__ == "__main__":

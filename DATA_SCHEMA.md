@@ -1,12 +1,12 @@
 # Warsaw Transit Telemetry & Delay Attribution: Data Schema Reference
 
-This document provides a comprehensive technical reference for all data schemas used across the Warsaw Transit Telemetry & Delay Attribution System, including Track B primary observed telemetry (Historian Medallion tiers), Track A baseline GTFS-RT feeds, exogenous auxiliary stores, and the unified modeling feature mart.
+This document provides the canonical technical reference for all data schemas used across the Warsaw Transit Telemetry & Delay Attribution System, including Track B primary observed telemetry (Historian Medallion tiers), Track A legacy GTFS-RT baseline feeds, exogenous auxiliary stores, and the unified modeling feature mart.
 
 ---
 
 ## 1. Data Flow & Master Analysis Table Overview
 
-The telemetry pipeline processes transit observations through progressive refinement stages, culminating in the **Master Feature Mart**, which serves as the single source of truth for econometric regression, machine learning benchmarks, and xAI delay attribution.
+The telemetry pipeline processes transit observations through progressive Medallion refinement stages, culminating in the **Observed Master Feature Mart (`data/historian/processed/feature_mart_observed.parquet`)**, which serves as the single source of truth for econometric panel regression, gradient boosting benchmarks, and xAI attribution.
 
 ### 1.1 Pipeline Data Flow
 
@@ -14,51 +14,51 @@ The telemetry pipeline processes transit observations through progressive refine
 flowchart TD
     subgraph INGESTION["Stage 1-2 · Dual-Track Ingestion & Medallion Storage"]
         subgraph TRACK_B["Track B: Observed Ground Truth (Primary)"]
-            UM["🏛️ Warsaw City API\ndane.um.warszawa.pl · 10s grid"]
-            BRONZE["📦 Bronze Verbatim Store\ndata/historian/bronze/YYYY-MM-DD/"]
-            SILVER["🚗 Silver Trajectories\ndata/historian/silver/trajectories/\n38.2M GPS fixes · velocity & accel"]
-            GOLD["🥇 Gold Stop Events\ndata/historian/gold/stop_events/\n2.64M events · 103,450 trips"]
+            UM["Warsaw City API\ndane.um.warszawa.pl · 10s grid"]
+            BRONZE["Bronze Daily Parquet\ndata/historian/bronze_parquet/date=YYYY-MM-DD/\n616.0M raw GPS fixes (61 days)"]
+            SILVER["Silver Trajectories\ndata/historian/silver/date=YYYY-MM-DD/trajectories.parquet\n485.9M GPS fixes · kinematic speed & ±3h UTC stitch"]
+            GOLD["Gold Stop Events\ndata/historian/gold/stop_events/date=YYYY-MM-DD/stop_events.parquet\n42.82M stop events · 1.69M trips"]
             UM --> BRONZE --> SILVER --> GOLD
         end
 
         subgraph TRACK_A["Track A: GTFS-RT Baseline (Reference)"]
-            GTFSRT["🛰️ GTFS-RT Protobuf Feed\napi.zbiorkom.live (v6) · 30s"]
-            RAW["🗄️ Raw Parquet Partitions\ndata/raw/year=YYYY/month=MM/day=DD/\n24.4M records · frozen baseline"]
+            GTFSRT["GTFS-RT Protobuf Feed\napi.zbiorkom.live (v6) · 30s"]
+            RAW["Raw Parquet Partitions\ndata/raw/year=YYYY/month=MM/day=DD/\n24.4M records · frozen baseline"]
             GTFSRT --> RAW
         end
 
-        GTFS["📅 Static GTFS Timetable\ndata/gtfs_static/ + data/gtfs/"]
+        GTFS["Static GTFS Timetable\ndata/historian/gtfs/ + data/gtfs/"]
         GTFS -.->|"schedule match"| GOLD
         GTFS -.->|"schedule reference"| RAW
     end
 
     subgraph EXOGENOUS["Stage 2 · Exogenous Sources"]
-        WEATHER["🌦️ Synoptic Weather\nimgw_weather_hourly.parquet\nis_raining · lags · cumulative"]
-        OSM["🛣️ Road Topology\nosm_corridor_segments.parquet\n10,081 stop-to-stop links · signals"]
-        CAL["📆 Polish Calendar\ncalendar_lookup.parquet\nschool days · national holidays"]
-        HUB["🚉 Stop Interchanges\ntransit_stop_interchanges.parquet\n7,372 stops · 300m Metro M1/M2"]
+        WEATHER["Synoptic Weather\nimgw_weather_hourly.parquet\n2,523 hrs · Open-Meteo (m/s) + IMGW"]
+        OSM["Road & Rail Topology\nosm_corridor_segments.parquet\n10,081 links (35,295 OSM ways · 87.0% lanes · 99.12% tram ROW)"]
+        CAL["Polish Calendar\ncalendar_lookup.parquet\n1,461 days (2024-2027) · incl. Dec 24 Wigilia"]
+        HUB["Stop Interchanges\ntransit_stop_interchanges.parquet\n6,894 stops · 300m Metro M1/M2 (39 stations)"]
     end
 
     subgraph FUSION["Stage 3 · Scalable Spatiotemporal Fusion"]
         direction TB
-        SQL["⚙️ DuckDB Streaming Key-Join SQL\nstreaming projection · memory downcasting · IPS weights"]
+        SQL["DuckDB Streaming Key-Join SQL\npriority deduplication · arrival-based headway · 18-cell Horvitz-Thompson IPS"]
     end
 
-    subgraph MART["🎯 Master Analysis Datasets"]
-        FM_OBS["✅ feature_mart_observed.parquet (Track B)\n2,276,591 rows × 50 columns\nOct 18 – Oct 22, 2026 (PRIMARY)"]
-        FM_REF["📋 feature_mart.parquet (Track A)\n8,828,803 rows × 45 columns\nOct 4 – Oct 17, 2026 (BASELINE)"]
+    subgraph MART["Master Analysis Datasets"]
+        FM_OBS["feature_mart_observed.parquet (Track B)\n34.62M rows × 58 columns (~1.39 GB · 1.58M trips)\nOct 18 – Dec 17, 2026 (PRIMARY)"]
+        FM_REF["feature_mart.parquet (Track A)\n8.83M rows · Oct 4 – Oct 17, 2026 (LEGACY BASELINE)"]
     end
 
     subgraph ANALYSIS["Stage 4-5 · Modeling & xAI"]
-        TWFE["📐 Econometric TWFE\nWeighted Least Squares (WLS)"]
-        GBM["🌳 LightGBM + CatBoost\nHuber Loss (δ=60s) · Winsorization"]
-        XAI["🔍 xAI Suite\nTreeSHAP · ALE Curves · DiCE"]
+        TWFE["Econometric TWFE\nOLS / WLS + Chunked Route-Clustered CRVE"]
+        GBM["LightGBM + CatBoost\nUnconstrained · Huber Loss (δ=120s) · Native NaN"]
+        XAI["xAI Suite\nIPS-Weighted Coalition TreeSHAP · ALE · Bus-Only 2D ROW · Sensitivity"]
     end
 
-    GOLD -->|"observed stop events\narrival delay Δt"| SQL
+    GOLD -->|"observed stop events\nΔt_run & Δt_run_pure"| SQL
     RAW -.->|"legacy reference"| SQL
-    WEATHER -->|"hourly & decomposed join\non timestamp_bucket"| SQL
-    OSM -->|"spatial topology join\non stop_id_prev + stop_id_curr"| SQL
+    WEATHER -->|"source-priority hourly join\non timestamp_bucket"| SQL
+    OSM -->|"spatial topology join\non prev_stop_id + stop_id"| SQL
     CAL -->|"date join\non calendar_date"| SQL
     HUB -->|"stop centrality join\non stop_id"| SQL
     SQL --> FM_OBS
@@ -66,15 +66,6 @@ flowchart TD
     FM_OBS --> TWFE
     FM_OBS --> GBM
     FM_OBS --> XAI
-
-    style FM_OBS fill:#16a34a,color:#fff,stroke:#15803d,stroke-width:3px
-    style FM_REF fill:#64748b,color:#fff,stroke:#475569,stroke-width:2px
-    style MART fill:#dcfce7,stroke:#16a34a,stroke-width:2px
-    style TRACK_B fill:#eff6ff,stroke:#3b82f6,stroke-width:2px
-    style TRACK_A fill:#f8fafc,stroke:#94a3b8
-    style EXOGENOUS fill:#fff7ed,stroke:#f97316
-    style FUSION fill:#faf5ff,stroke:#a855f7
-    style ANALYSIS fill:#fefce8,stroke:#eab308
 ```
 
 ---
@@ -83,74 +74,76 @@ flowchart TD
 
 ```mermaid
 erDiagram
-    GOLD_STOP_EVENTS {
-        STRING trip_id FK
-        STRING route_id FK
-        STRING vehicle_id
-        STRING stop_id FK
-        INT32  stop_sequence
-        BIGINT scheduled_arrival_time
-        BIGINT observed_arrival_time
-        FLOAT  arrival_delay_seconds
-        BIGINT scheduled_departure_time
-        BIGINT observed_departure_time
-        FLOAT  departure_delay_seconds
-        FLOAT  delta_t_run
-        FLOAT  delta_t_dwell
-        FLOAT  observed_run_time_s
-        BOOLEAN is_interpolated
-        FLOAT  interpolation_gap_seconds
-        STRING date
-    }
-
     SILVER_TRAJECTORIES {
-        STRING trip_id FK
-        STRING route_id FK
-        STRING vehicle_id
-        DOUBLE lat
-        DOUBLE lon
-        BIGINT timestamp
-        DOUBLE velocity_kmh
-        DOUBLE acceleration_ms2
-        DOUBLE distance_from_prev_m
-        BIGINT time_gap_s
+        VARCHAR service_date
+        VARCHAR vehicle_type
+        VARCHAR vehicle_number
+        VARCHAR route_id
+        VARCHAR brigade
+        DOUBLE  lat
+        DOUBLE  lon
+        BIGINT  gps_timestamp_utc
+        VARCHAR gps_time_str
+        BIGINT  tick_ts
+        FLOAT   delta_t_s
+        FLOAT   delta_d_m
+        FLOAT   speed_mps
+        BOOLEAN is_static
+        INTEGER n_ticks_seen
+        VARCHAR matched_trip_id
+        DATE    date
     }
 
-    STATIC_GTFS_TRIPS {
-        STRING trip_id PK
-        STRING route_id FK
-        STRING service_id
-        STRING shape_id
-    }
-
-    STATIC_GTFS_ROUTES {
-        STRING route_id PK
-        STRING route_short_name
-        STRING route_long_name
-        INT    route_type
+    GOLD_STOP_EVENTS {
+        VARCHAR service_date
+        VARCHAR trip_id FK
+        VARCHAR route_id FK
+        VARCHAR brigade
+        VARCHAR vehicle_number
+        VARCHAR vehicle_type
+        INTEGER stop_sequence
+        VARCHAR stop_id FK
+        VARCHAR stop_name
+        BIGINT  scheduled_arrival_utc
+        BIGINT  scheduled_departure_utc
+        BIGINT  actual_arrival_utc
+        BIGINT  actual_departure_utc
+        INTEGER arrival_delay_seconds
+        INTEGER departure_delay_seconds
+        INTEGER dwell_seconds
+        INTEGER zbk_forecast_delay_s
+        INTEGER forecast_error_s
+        VARCHAR event_type
+        VARCHAR confidence
+        FLOAT   min_distance_to_stop_m
+        DATE    date
     }
 
     IMGW_WEATHER_HOURLY {
-        STRING    station_id PK
+        VARCHAR   station_id
+        VARCHAR   station_name
+        TIMESTAMP timestamp
         TIMESTAMP timestamp_bucket PK
         DOUBLE    temperature_c
+        DOUBLE    relative_humidity
         DOUBLE    precipitation_mm
         DOUBLE    wind_speed_ms
-        DOUBLE    relative_humidity
         DOUBLE    pressure_hpa
         BOOLEAN   freezing_rain_flag
         DOUBLE    visibility_m
-        BIGINT    is_raining
-        STRING    rain_intensity_category
-        DOUBLE    precip_lag_1h
-        DOUBLE    precip_3h_cumulative
+        VARCHAR   source
+        VARCHAR   wind_speed_unit
     }
 
     OSM_CORRIDOR_SEGMENTS {
-        STRING  edge_id PK
-        STRING  stop_id_prev FK
-        STRING  stop_id_curr FK
-        STRING  corridor_name
+        VARCHAR edge_id PK
+        VARCHAR corridor_name
+        VARCHAR stop_id_prev FK
+        VARCHAR stop_id_curr FK
+        VARCHAR stop_name_prev
+        VARCHAR stop_name_curr
+        VARCHAR slug_prev
+        VARCHAR slug_curr
         DOUBLE  segment_length_meters
         DOUBLE  actual_path_length_meters
         DOUBLE  tortuosity_ratio
@@ -160,406 +153,412 @@ erDiagram
     }
 
     CALENDAR_LOOKUP {
-        STRING calendar_date PK
-        BIGINT is_school_day
-        BIGINT is_public_holiday
-        BIGINT is_holiday_eve
+        VARCHAR calendar_date PK
+        BIGINT  is_school_day
+        BIGINT  is_public_holiday
+        BIGINT  is_holiday_eve
     }
 
     TRANSIT_STOP_INTERCHANGES {
-        STRING stop_id PK
-        STRING stop_name
-        BIGINT interchange_line_count
-        BIGINT is_metro_proximity
-        DOUBLE min_dist_to_metro_m
-        BIGINT is_major_transfer_hub
-    }
-
-    FEATURE_MART {
-        STRING  trip_id
-        STRING  route_id
-        STRING  vehicle_id
-        STRING  stop_id
-        STRING  prev_stop_id
-        INT     arrival_delay_seconds
-        INT     departure_delay_seconds
-        INT     prev_stop_delay
-        INT     prev2_stop_delay
-        DECIMAL delta_t_run
-        DOUBLE  trip_progress
-        INT     is_tram
-        STRING  transit_cohort
-        TSTZ    arrival_ts
-        TSTZ    timestamp_bucket
-        BIGINT  hour_of_day
-        BIGINT  day_of_week
-        INT     is_weekend
-        INT     is_peak_hour
-        BIGINT  is_school_day
-        BIGINT  is_public_holiday
-        BIGINT  headway_actual_s
-        DOUBLE  headway_deviation
+        VARCHAR stop_id PK
+        VARCHAR stop_name
         BIGINT  interchange_line_count
         BIGINT  is_metro_proximity
-        DOUBLE  temperature_c
-        DOUBLE  precipitation_mm
-        BIGINT  is_raining
-        STRING  rain_intensity_category
-        DOUBLE  precip_lag_1h
-        DOUBLE  precip_3h_cumulative
-        DOUBLE  wind_speed_ms
-        BOOLEAN freezing_rain_flag
-        STRING  corridor_name
-        DOUBLE  segment_length_meters
-        BOOLEAN is_dedicated_right_of_way
-        BIGINT  signalized_intersection_count
-        BIGINT  lane_capacity
-        DOUBLE  inverse_sampling_weight
+        DOUBLE  min_dist_to_metro_m
+        BIGINT  is_major_transfer_hub
     }
 
-    GOLD_STOP_EVENTS ||--o{ FEATURE_MART : "trajectory lag & arrival join (trip_id + stop_sequence)"
+    FEATURE_MART_OBSERVED {
+        VARCHAR   service_date
+        VARCHAR   trip_id
+        VARCHAR   route_id
+        VARCHAR   vehicle_id
+        INTEGER   stop_sequence
+        VARCHAR   stop_id
+        VARCHAR   prev_stop_id
+        INTEGER   arrival_delay_seconds
+        INTEGER   departure_delay_seconds
+        INTEGER   dwell_seconds
+        INTEGER   prev_dwell_seconds
+        INTEGER   prev_stop_delay
+        INTEGER   prev2_stop_delay
+        DOUBLE    delta_t_run
+        DOUBLE    delta_t_run_pure
+        INTEGER   delta_t_dwell
+        BIGINT    observed_run_time_s
+        DOUBLE    trip_progress
+        INTEGER   is_tram
+        VARCHAR   transit_cohort
+        TIMESTAMP arrival_ts
+        TIMESTAMP timestamp_bucket
+        BIGINT    hour_of_day
+        BIGINT    day_of_week
+        INTEGER   is_weekend
+        INTEGER   is_peak_hour
+        BIGINT    is_school_day
+        BIGINT    is_public_holiday
+        BIGINT    headway_actual_s
+        DOUBLE    headway_deviation
+        BIGINT    interchange_line_count
+        BIGINT    is_metro_proximity
+        DOUBLE    temperature_c
+        DOUBLE    precipitation_mm
+        INTEGER   is_raining
+        INTEGER   rain_intensity_category
+        DOUBLE    precip_lag_1h
+        DOUBLE    precip_3h_cumulative
+        DOUBLE    wind_speed_ms
+        BOOLEAN   freezing_rain_flag
+        VARCHAR   corridor_name
+        INTEGER   osm_matched
+        DOUBLE    segment_length_meters
+        DOUBLE    actual_path_length_meters
+        DOUBLE    tortuosity_ratio
+        BIGINT    signalized_intersection_count
+        BOOLEAN   is_dedicated_right_of_way
+        BIGINT    lane_capacity
+        INTEGER   is_study_corridor
+    }
+
     SILVER_TRAJECTORIES ||--o{ GOLD_STOP_EVENTS : "linear stop arrival interpolation"
-    STATIC_GTFS_TRIPS ||--o{ GOLD_STOP_EVENTS : "schedule join (trip_id)"
-    STATIC_GTFS_ROUTES ||--o{ STATIC_GTFS_TRIPS : "route metadata (route_id)"
-    IMGW_WEATHER_HOURLY ||--o{ FEATURE_MART : "hourly temporal join (timestamp_bucket)"
-    OSM_CORRIDOR_SEGMENTS ||--o{ FEATURE_MART : "spatial join (stop_id_prev + stop_id_curr)"
-    CALENDAR_LOOKUP ||--o{ FEATURE_MART : "date join (calendar_date)"
-    TRANSIT_STOP_INTERCHANGES ||--o{ FEATURE_MART : "stop join (stop_id)"
+    GOLD_STOP_EVENTS ||--o{ FEATURE_MART_OBSERVED : "adjacent stop transitions (stop_seq = prev_seq + 1)"
+    IMGW_WEATHER_HOURLY ||--o{ FEATURE_MART_OBSERVED : "hourly join (timestamp_bucket)"
+    OSM_CORRIDOR_SEGMENTS ||--o{ FEATURE_MART_OBSERVED : "priority slug/stop_id join (prev_stop_id + stop_id)"
+    CALENDAR_LOOKUP ||--o{ FEATURE_MART_OBSERVED : "date join (CAST(arrival_ts AS DATE) = calendar_date)"
+    TRANSIT_STOP_INTERCHANGES ||--o{ FEATURE_MART_OBSERVED : "stop join (stop_id)"
 ```
 
 ---
 
-### Table Usage at a Glance
+### 1.3 Table Usage at a Glance
 
-| Dataset | File Path | Format / Size | Role in System | Analysis Status |
+| Dataset | File Path | Format / Scale | Role in System | Status |
 | :--- | :--- | :--- | :--- | :---: |
-| **Observed Feature Mart (Track B)** | `data/processed/feature_mart_observed.parquet` | Parquet (~85 MB, 2.28M rows) | Master modeling matrix (Observed Ground Truth) | **PRIMARY ANALYSIS** 🎯 |
-| **Gold Stop Events (Track B)** | `data/historian/gold/stop_events/date=*/stop_events.parquet` | Parquet (~68 MB, 2.64M rows) | Reconstructed stop arrivals and departures | Ground Truth Tier |
-| **Silver Trajectories (Track B)**| `data/historian/silver/trajectories/date=*/trajectories.parquet` | Parquet (~450 MB, 38.2M rows) | Deduplicated GPS fixes with velocity/accel | Cleaned Silver Tier |
-| **Legacy Feature Mart (Track A)** | `data/processed/feature_mart.parquet` | Parquet (~286 MB, 8.83M rows) | Master modeling matrix (Frozen GTFS-RT Reference) | Baseline Benchmark |
-| **Raw Telemetry Partitions** | `data/raw/year=*/month=*/day=*/*.parquet` | Parquet (~225 MB, 24.4M rows) | Track A GTFS-RT historical archive | Ingestion / Baseline |
-| **Static GTFS Schedules** | `data/gtfs_static/` & `data/gtfs/` | Text CSV / DuckDB (~163 MB) | Scheduled timetable reference | Reference Lookup |
-| **Hourly Weather Telemetry** | `data/processed/imgw_weather_hourly.parquet` | Parquet (~35 KB, 1,057 hours) | IMGW synoptic weather + decomposed rain features | Joined into Mart |
-| **Corridor Road Topology** | `data/processed/osm_corridor_segments.parquet` | Parquet (~438 KB, 10,081 links) | Road & signal infrastructure | Joined into Mart |
-| **Polish Calendar Lookup** | `data/processed/calendar_lookup.parquet` | Parquet (~11 KB, 3,652 days) | School days & national holidays | Joined into Mart |
-| **Stop Interchanges & Metro** | `data/processed/transit_stop_interchanges.parquet` | Parquet (~150 KB, 7,372 stops) | Hub connectivity & transfer load | Joined into Mart |
+| **Observed Feature Mart (Track B)** | `data/historian/processed/feature_mart_observed.parquet` | Parquet (~1.39 GB, 34,616,239 rows × 58 cols, 1.58M trips) | Master modeling matrix (Observed Ground Truth) | **PRIMARY ANALYSIS** |
+| **Gold Stop Events (Track B)** | `data/historian/gold/stop_events/date=*/stop_events.parquet` | Date-partitioned Parquet (42.82M events, 1.69M trips, 22 cols) | Reconstructed stop arrivals & departures | Ground Truth Tier |
+| **Silver Trajectories (Track B)** | `data/historian/silver/date=*/trajectories.parquet` | Date-partitioned Parquet (485.9M fixes, 17 cols) | Deduplicated GPS fixes with speed & trip match | Cleaned Silver Tier |
+| **Legacy Feature Mart (Track A)** | `data/processed/feature_mart.parquet` | Parquet (~286 MB, 8.83M rows) | Frozen GTFS-RT baseline reference | Legacy Reference |
+| **Raw GTFS-RT Partitions (Track A)** | `data/raw/year=*/month=*/day=*/*.parquet` | Hive-partitioned Parquet (24.4M rows) | Track A historical archive (Oct 4–17, 2026) | Legacy Archive |
+| **Static GTFS Schedules** | `data/historian/gtfs/` & `data/gtfs/` | Versioned ZIP / DuckDB indices | Weekly content-addressed timetables | Reference Lookup |
+| **Hourly Weather Telemetry** | `data/processed/imgw_weather_hourly.parquet` | Parquet (~60 KB, 2,523 rows × 13 cols) | Open-Meteo (`m/s`) + IMGW synoptic weather | Joined into Mart |
+| **Corridor & Citywide OSM Topology** | `data/processed/osm_corridor_segments.parquet` | Parquet (~711 KB, 10,081 links × 14 cols; 35,295 OSM ways) | Stop-to-stop geometry, signals, OSM `bus:lanes`/`lanes` (87.0% cov.)/tram ROW | Joined into Mart |
+| **Polish Calendar Lookup** | `data/processed/calendar_lookup.parquet` | Parquet (~11 KB, 1,461 days, 2024–2027) | School days & statutory holidays (incl. Dec 24 Wigilia from 2025) | Joined into Mart |
+| **Stop Interchanges & Metro** | `data/processed/transit_stop_interchanges.parquet` | Parquet (~230 KB, 6,894 stops × 6 cols) | Transfer centrality & 300m Metro M1/M2 proximity | Joined into Mart |
 
 ---
 
-## 2. Primary Analysis Dataset: Unified Feature Mart
+## 2. Primary Analysis Dataset: Unified Observed Feature Mart
 
-* **Primary File Path**: [`data/processed/feature_mart_observed.parquet`](data/processed/feature_mart_observed.parquet) (Track B Observed Telemetry)
-* **Comparative Reference**: [`data/processed/feature_mart.parquet`](data/processed/feature_mart.parquet) (Track A GTFS-RT Baseline)
-* **Status**: **ACTIVE TARGET FOR ALL EMPIRICAL ANALYSIS, BENCHMARKS & xAI**
-* **Dimensions**: **2,276,591 rows × 50 columns** (compressed Apache Parquet with Snappy)
-* **Observation Unit**: Single stop-to-stop transit vehicle arrival transition $(i, s, t)$
+* **Canonical File Path**: [`data/historian/processed/feature_mart_observed.parquet`](data/historian/processed/feature_mart_observed.parquet) (`DataPaths.feature_mart_observed` in `src/core/config.py`)
+* **Comparative Legacy Reference**: [`data/processed/feature_mart.parquet`](data/processed/feature_mart.parquet) (Track A GTFS-RT baseline)
+* **Dimensions**: **34,616,239 rows × 58 columns** (~1.39 GB Snappy-compressed Parquet across **1,580,201** service-dated trips and **269** routes; `is_terminal_stop = FALSE`, adjacent `STOPPED` links `stop_sequence = prev_stop_seq + 1`, `|delta_t_run| <= 600s`, `osm_matched = 98.79%`, ZTM Oct 25 DST wall-clock fold resolved)
+* **Observation Unit**: Single adjacent stop-to-stop transit vehicle transition $(i, s-1 \to s, t)$
 
-### Schema & Data Dictionary
+### Schema & Data Dictionary (Exact 58 Parquet Columns)
 
-| Column Name | Data Type | Nullable | Domain Taxonomy | Description & Example |
-| :--- | :--- | :---: | :--- | :--- |
-| `trip_id` | `VARCHAR` | No | Identifier | Unique GTFS trip identifier (e.g., `'100/1/TP-SZO'`) |
-| `route_id` | `VARCHAR` | No | Identifier | Transit line number (e.g., `'17'`, `'503'`, `'709'`) |
-| `vehicle_id` | `VARCHAR` | No | Identifier | Physical vehicle tracking code (e.g., `'1001'`, `'5402'`) |
-| `stop_sequence` | `INTEGER` | No | Operational | Sequential stop index along the trip (1, 2, 3...) |
-| `stop_id` | `VARCHAR` | No | Spatial Key | Current GTFS stop ID (e.g., `'700201'`) |
-| `prev_stop_id` | `VARCHAR` | Yes | Spatial Key | Upstream stop ID traversed immediately prior |
-| **`arrival_delay_seconds`** | `FLOAT` | No | **Target Variable** | **Primary regression target**: Observed minus scheduled arrival time ($\Delta t$, in seconds) |
-| `departure_delay_seconds` | `FLOAT` | Yes | Target / Auxiliary | Observed minus scheduled departure time ($\Delta t_{dep}$, in seconds) |
-| `prev_stop_delay` | `FLOAT` | Yes | Operational | Lag-1 delay at preceding stop ($\Delta t_{s-1}$, in seconds) |
-| `prev2_stop_delay` | `FLOAT` | Yes | Operational | Lag-2 delay two stops prior ($\Delta t_{s-2}$, in seconds) |
-| `delta_t_run` | `FLOAT` | Yes | Operational | Running delay component: $\Delta t_{arr, s} - \Delta t_{dep, s-1}$ (seconds) |
-| `delta_t_dwell` | `FLOAT` | Yes | Operational | Dwell delay component: $\Delta t_{dep, s} - \Delta t_{arr, s}$ (seconds) |
-| `observed_run_time_s` | `FLOAT` | Yes | Operational | Actual elapsed transit time between stops (seconds) |
-| `trip_progress` | `DOUBLE` | No | Operational | Normalized route completion ratio $\in [0.0, 1.0]$ |
-| `is_origin_stop` | `BOOLEAN` | No | Operational | Flag indicating trip terminal departure (`true` if first stop) |
-| `is_terminal_stop` | `BOOLEAN` | No | Operational | Flag indicating route terminus (`true` if final stop) |
-| `is_tram` | `INTEGER` | No | Fleet / Mode | Modal indicator: `1` for electric tram, `0` for bus |
-| `transit_cohort` | `VARCHAR` | No | Operational | Classification: `'urban_tram'`, `'urban_bus'`, `'suburban_bus'`, `'other'` |
-| `arrival_ts` | `TIMESTAMPTZ` | No | Temporal Key | Microsecond-precision timestamp of vehicle arrival |
-| `timestamp_bucket` | `TIMESTAMPTZ` | No | Temporal Key | Hourly-truncated timestamp for weather joining (e.g., `2026-10-18 08:00:00+00`) |
-| `hour_of_day` | `BIGINT` | No | Temporal | Local hour $\in [0, 23]$ |
-| `day_of_week` | `BIGINT` | No | Temporal | Day index: $0 = \text{Monday}, \dots, 6 = \text{Sunday}$ |
-| `is_weekend` | `INTEGER` | No | Temporal | Binary flag: `1` on Saturday/Sunday, `0` on weekdays |
-| `is_peak_hour` | `INTEGER` | No | Temporal | Binary flag: `1` during rush hours (07:00–09:00, 16:00–18:00) |
-| `is_morning_peak` | `INTEGER` | No | Temporal | Binary flag: `1` during morning rush hour (07:00–09:00) |
-| `is_evening_peak` | `INTEGER` | No | Temporal | Binary flag: `1` during evening rush hour (16:00–18:00) |
-| `is_school_day` | `BIGINT` | No | Calendar | Binary flag: `1` if Polish public schools are in session |
-| `is_public_holiday` | `BIGINT` | No | Calendar | Binary flag: `1` on official Polish national holidays |
-| `headway_actual_s` | `BIGINT` | Yes | Operational | Observed vehicle time interval following prior bus on same route (seconds) |
-| `headway_deviation` | `DOUBLE` | Yes | Operational | Normalized headway deviation: $(h_{actual} - h_{sched}) / h_{sched}$ |
-| `interchange_line_count` | `BIGINT` | No | Infrastructure | Number of distinct transit routes serving the stop (network centrality) |
-| `is_metro_proximity` | `BIGINT` | No | Infrastructure | Binary flag: `1` if stop is within 300m walking radius of Metro M1/M2 |
-| `temperature_c` | `DOUBLE` | No | Meteorological | Synoptic 2m ambient air temperature in Celsius |
-| `precipitation_mm` | `DOUBLE` | No | Meteorological | Cumulative hourly liquid rainfall / liquid equivalent (mm) |
-| `is_raining` | `BIGINT` | No | Meteorological | Binary rain indicator: `1` if `precipitation_mm > 0`, else `0` |
-| `rain_intensity_category` | `VARCHAR` | No | Meteorological | Rain classification: `'none'`, `'light'`, `'moderate'`, `'heavy'` |
-| `precip_lag_1h` | `DOUBLE` | No | Meteorological | Preceding 1-hour precipitation depth ($t-1$, mm) |
-| `precip_3h_cumulative` | `DOUBLE` | No | Meteorological | Moving 3-hour cumulative rainfall ($t-3 \to t$, mm) |
-| `wind_speed_ms` | `DOUBLE` | No | Meteorological | 10m sustained horizontal wind speed (m/s) |
-| `relative_humidity` | `DOUBLE` | No | Meteorological | Relative atmospheric humidity percentage $\in [0, 100]$ |
-| `freezing_rain_flag` | `BOOLEAN` | No | Meteorological | Binary indicator for road icing / freezing drizzle |
-| `corridor_name` | `VARCHAR` | Yes | Topology | Name of primary arterial corridor (e.g., `'Puławska'`, `'Trasa W-Z'`) |
-| `segment_length_meters` | `DOUBLE` | No | Topology | Stop-to-stop road segment traversal length (meters) |
-| `actual_path_length_meters`| `DOUBLE` | No | Topology | True roadway centerline path distance (meters) |
-| `tortuosity_ratio` | `DOUBLE` | No | Topology | Route curve ratio: $d_{\text{actual}} / d_{\text{euclidean}}$ |
-| `signalized_intersection_count` | `BIGINT` | No | Topology | Number of traffic signals along the road segment |
-| `is_dedicated_right_of_way` | `BOOLEAN` | No | Topology | Physical right-of-way segregation: `true` for tram tracks / bus lanes |
-| `lane_capacity` | `BIGINT` | No | Topology | Total mixed-traffic vehicular travel lanes on the corridor |
-| `is_study_corridor` | `INTEGER` | No | Topology | Binary flag: `1` if segment lies on one of Warsaw's 4 focal study corridors |
-| `inverse_sampling_weight` | `DOUBLE` | Yes | Sampling | Normalized Inverse Probability of Sampling (IPS) weight $w_i$ |
+| # | Column Name | DuckDB / Parquet Type | Nullable | Domain Taxonomy | Description & Exact Formula / Encoding |
+| :-: | :--- | :--- | :---: | :--- | :--- |
+| 1 | `service_date` | `VARCHAR` | No | Identifier | Operating GTFS service date (`'YYYY-MM-DD'`), preserving overnight trips crossing `00:00` local time |
+| 2 | `trip_id` | `VARCHAR` | No | Identifier | Static GTFS trip identifier (e.g., `'100/1/TP-SZO'`); hashed via DuckDB `hash(trip_id)` during 34M pushdown |
+| 3 | `route_id` | `VARCHAR` | No | Identifier | Warsaw ZTM transit line code (e.g., `'17'`, `'186'`, `'709'`, `'N37'`) |
+| 4 | `vehicle_id` | `VARCHAR` | Yes | Identifier | Physical fleet number (`vehicle_number` from Gold); hashed via `hash(vehicle_id)` for 34M vehicle-rotation purging |
+| 5 | `stop_sequence` | `INTEGER` | No | Operational | Sequential stop index along the trip (`>= 1` since origin stop `0` has no predecessor) |
+| 6 | `stop_id` | `VARCHAR` | No | Spatial Key | Current GTFS stop identifier / Zbiorkom stop slug |
+| 7 | `stop_name` | `VARCHAR` | Yes | Spatial Label | Human-readable stop name (e.g., `'Centrum 01'`) |
+| 8 | `prev_stop_id` | `VARCHAR` | No | Spatial Key | Immediately preceding stop identifier (`stop_sequence - 1`) |
+| 9 | `arrival_delay_seconds` | `INTEGER` | No | Cumulative Delay | Observed minus scheduled arrival time at stop $s$: $\Delta t_{\text{arr}, s}$ (seconds; `>0` late, `<0` early) |
+| 10 | `departure_delay_seconds` | `INTEGER` | Yes | Cumulative Delay | Observed minus scheduled departure time at stop $s$: $\Delta t_{\text{dep}, s}$ (seconds) |
+| 11 | `dwell_seconds` | `INTEGER` | Yes | Operational | Observed stop dwell duration at stop $s$: `actual_departure_utc - actual_arrival_utc` (seconds) |
+| 12 | `prev_dwell_seconds` | `INTEGER` | Yes | Operational | Observed dwell duration at upstream stop $s-1$ (seconds); persisted to isolate dwell vs pure running time |
+| 13 | `zbk_forecast_delay_s` | `INTEGER` | Yes | Reference Feed | Concurrent Zbiorkom GTFS-RT predicted delay at stop $s$ (seconds) |
+| 14 | `forecast_error_s` | `INTEGER` | Yes | Reference Feed | Observed minus forecast delay (`arrival_delay_seconds - zbk_forecast_delay_s`, seconds) |
+| 15 | `confidence` | `VARCHAR` | Yes | Data Quality | Gold stop-event reconstruction confidence tier (`'HIGH'`, `'MEDIUM'`, `'LOW'`) |
+| 16 | `prev_stop_delay` | `INTEGER` | Yes | Operational | Lag-1 arrival delay at preceding stop $s-1$ ($\Delta t_{\text{arr}, s-1}$, seconds) |
+| 17 | `prev2_stop_delay` | `INTEGER` | Yes | Operational | Lag-2 arrival delay two stops prior ($\Delta t_{\text{arr}, s-2}$, seconds) |
+| 18 | **`delta_t_run`** | `DOUBLE` | No | **Primary Target** | **Primary modeling target** (stop-to-stop delay increment, seconds): on origin-leaving links (`prev_stop_seq = min_seq`) or explicit timing points (`prev_sched_dep > prev_sched_arr`), equals $\Delta t_{\text{arr}, s} - \Delta t_{\text{dep}, s-1}$; on standard intermediate stops where Warsaw ZTM GTFS sets `prev_sched_dep == prev_sched_arr`, equals $\Delta t_{\text{arr}, s} - \Delta t_{\text{arr}, s-1}$ (which embeds upstream dwell `prev_dwell_seconds` because ZTM bundles dwell into inter-stop timetable time). Bounded to `[-600, +600]`. |
+| 19 | **`delta_t_run_pure`** | `DOUBLE` | Yes | **Auxiliary Target** | Pure inter-stop running delay evolution excluding upstream dwell: $\Delta t_{\text{arr}, s} - \Delta t_{\text{dep}, s-1}$ (seconds, strictly negative mean because unscheduled dwell is subtracted out) |
+| 20 | `delta_t_dwell` | `INTEGER` | Yes | Operational | Dwell delay increment at stop $s$: $\Delta t_{\text{dep}, s} - \Delta t_{\text{arr}, s}$ (seconds) |
+| 21 | `observed_run_time_s` | `BIGINT` | Yes | Operational | Observed link travel time `actual_arrival_utc[s] - actual_departure_utc[s-1]` (seconds) |
+| 22 | `trip_progress` | `DOUBLE` | No | Operational | Normalized route completion ratio `(stop_sequence - min_seq) / (max_seq - min_seq)` $\in [0.0, 1.0]$ |
+| 23 | `is_origin_stop` | `BOOLEAN` | No | Operational | `true` iff `stop_sequence == min_seq` (always `false` in adjacent transition mart) |
+| 24 | `is_terminal_stop` | `BOOLEAN` | No | Operational | `true` iff `stop_sequence == max_seq` (strictly filtered to `false` in Track B mart: 0 terminal layovers) |
+| 25 | `is_tram` | `INTEGER` | No | Fleet / Mode | Binary mode flag: `1` for tram (`vehicle_type='tram'` or numeric line `< 100`), `0` for bus |
+| 26 | `transit_cohort` | `VARCHAR` | No | Operational | `'urban_tram'` (1–79), `'urban_bus'` (100–599), `'suburban_bus'` (700–899 & L-lines), `'night_bus'` (N01–N95), `'other'` |
+| 27 | `arrival_ts` | `TIMESTAMP` | No | Temporal Key | Wall-clock `Europe/Warsaw` local arrival timestamp (`timezone('Europe/Warsaw', to_timestamp(actual_arrival_utc))`) |
+| 28 | `timestamp_bucket` | `TIMESTAMP` | No | Temporal Key | Hourly-truncated `Europe/Warsaw` local timestamp (`date_trunc('hour', arrival_ts)`) for weather join |
+| 29 | `hour_of_day` | `BIGINT` | No | Temporal | Local Warsaw hour $\in [0, 23]$ |
+| 30 | `day_of_week` | `BIGINT` | No | Temporal | DuckDB `EXTRACT(dayofweek)` encoding: **`0 = Sunday, 1 = Monday, ..., 6 = Saturday`** |
+| 31 | `is_weekend` | `INTEGER` | No | Temporal | Binary flag: `1` when `day_of_week IN (0, 6)` (Sunday or Saturday), else `0` |
+| 32 | `is_peak_hour` | `INTEGER` | No | Temporal | Binary flag: `1` during morning (`07–09`) or evening (`16–18`) peak hours, else `0` |
+| 33 | `is_morning_peak` | `INTEGER` | No | Temporal | Binary flag: `1` when `hour_of_day BETWEEN 7 AND 9` |
+| 34 | `is_evening_peak` | `INTEGER` | No | Temporal | Binary flag: `1` when `hour_of_day BETWEEN 16 AND 18` |
+| 35 | `is_school_day` | `BIGINT` | No | Calendar | `1` if Polish public schools are in session (excludes weekends, school breaks, and public holidays) |
+| 36 | `is_public_holiday` | `BIGINT` | No | Calendar | `1` on statutory Polish national holidays (including Dec 24 Wigilia effective 2025+) |
+| 37 | `headway_actual_s` | `BIGINT` | Yes | Operational | Causal upstream **arrival** headway at stop $s-1$ behind preceding vehicle on same `(service_date, route_id, prev_stop_id)` within `[10, 3600]` seconds (uses `prev_actual_arr` to eliminate shared `prev_dwell` leakage) |
+| 38 | `headway_deviation` | `DOUBLE` | Yes | Operational | Raw headway irregularity in **seconds**: `headway_actual_s - headway_sched_s` (using causal scheduled arrival headway; `NULL` when unavailable — preserved natively by LightGBM/CatBoost and paired with `headway_deviation_is_missing` in TWFE) |
+| 39 | `interchange_line_count` | `BIGINT` | No | Infrastructure | Count of distinct scheduled transit lines serving downstream `stop_id` (default `1` if unmatched) |
+| 40 | `is_metro_proximity` | `BIGINT` | No | Infrastructure | `1` if downstream `stop_id` is within 300m great-circle radius of any of the 39 Warsaw Metro M1/M2 stations |
+| 41 | `temperature_c` | `DOUBLE` | No | Meteorological | Hourly 2m air temperature (°C) |
+| 42 | `precipitation_mm` | `DOUBLE` | No | Meteorological | Hourly total precipitation depth (mm/h) |
+| 43 | `is_raining` | `INTEGER` | No | Meteorological | Binary flag: `1` if `precipitation_mm > 0`, else `0` |
+| 44 | `rain_intensity_category` | `INTEGER` | No | Meteorological | Ordinal integer tier: `0` Dry (`0.0`), `1` Light (`(0.0, 0.5]`), `2` Moderate (`(0.5, 1.5]`), `3` Heavy (`> 1.5 mm/h`) |
+| 45 | `precip_lag_1h` | `DOUBLE` | No | Meteorological | Time-verified preceding 1-hour precipitation (`date_diff('hour', prev_ts, ts) = 1`, mm/h) |
+| 46 | `precip_3h_cumulative` | `DOUBLE` | No | Meteorological | Time-windowed 3-hour cumulative precipitation (`RANGE BETWEEN INTERVAL '2' HOUR PRECEDING AND CURRENT ROW`, mm) |
+| 47 | `wind_speed_ms` | `DOUBLE` | No | Meteorological | 10m horizontal wind speed strictly in **m/s** (Open-Meteo `wind_speed_unit=ms` + IMGW synoptic `m/s`) |
+| 48 | `relative_humidity` | `DOUBLE` | No | Meteorological | Hourly relative humidity (%) |
+| 49 | `freezing_rain_flag` | `BOOLEAN` | No | Meteorological | `true` when `temperature_c <= 0.5` and `precipitation_mm > 0.0` (icing / sleet risk) |
+| 50 | `corridor_name` | `VARCHAR` | Yes | Topology | Name of one of 12 Warsaw study corridors (if matched), else `NULL` |
+| 51 | `osm_matched` | `INTEGER` | No | Data Quality | Binary join flag: `1` if `(prev_stop_id, stop_id)` matched `osm_corridor_segments.parquet`, else `0` |
+| 52 | `segment_length_meters` | `DOUBLE` | No | Topology | Straight-line geodesic inter-stop distance (meters; `500.0` fallback if `osm_matched=0`) |
+| 53 | `actual_path_length_meters` | `DOUBLE` | No | Topology | Metric GTFS shape centerline path distance (meters; capped against loop-jump artifacts) |
+| 54 | `tortuosity_ratio` | `DOUBLE` | No | Topology | Path sinuosity `actual_path_length_meters / segment_length_meters` $\in [1.0, 3.0]$ |
+| 55 | `signalized_intersection_count` | `BIGINT` | No | Topology | Count of OSM traffic signal nodes within corridor buffer along the link (metric projection) |
+| 56 | `is_dedicated_right_of_way` | `BOOLEAN` | No | Topology | Physical ROW segregation derived from OSM `bus:lanes`/`highway=busway`/`railway=tram` tags (distinguishing segregated tram tracks from street-running rails and true citywide bus lanes) |
+| 57 | `lane_capacity` | `BIGINT` | No | Topology | Corridor vehicular lane count from OSM `lanes` tag (`2` fallback when unmatched/untagged) |
+| 58 | `is_study_corridor` | `INTEGER` | No | Topology | Binary flag: `1` if segment lies on one of Warsaw's **12 focal study corridors** (`corridor_name IS NOT NULL`), else `0` |
+
+> **Runtime Sampling Column (`inverse_sampling_weight`, `DOUBLE`)**: Not stored on disk in `feature_mart_observed.parquet`; dynamically appended by `src/fusion/sampling.py` (`load_feature_mart_sample()`).
+> - For full-population runs (`strategy="none"` / `sample_size=0`), `inverse_sampling_weight = 1.0` identically.
+> - For stratified subsamples (`strategy="stratified"`), trips are stratified across **18 orthogonal cells** (`3 weather [dry, light_rain, mod_heavy_rain]` $\times$ `3 infrastructure [tram_row, bus_dedicated_row, bus_mixed_traffic]` $\times$ `2 diurnal [peak, offpeak]`) and weighted via exact global stop-level Horvitz-Thompson IPS weights:
+>   $$w_i = \frac{N_{\text{pop}, k} / N_{\text{pop, total}}}{n_{\text{sample}, k} / n_{\text{sample, total}}}$$
+>   normalized to mean `1.0` across the sample.
 
 ---
 
-## 3. Which Features Are Used in Specific Analyses?
+## 3. Feature Subsets & Modeling Specifications
 
-The columns of the feature mart are organized into distinct modeling subsets depending on the econometric or machine learning methodology applied:
+### A. Econometric Baseline: Two-Way Fixed Effects (TWFE) Panel Regression (`src/models/twfe.py`)
+* **Dependent Variable ($Y$)**: `delta_t_run` (primary) or `delta_t_run_pure` (ablation).
+* **Specification**:
+  $$\Delta t_{\text{run}, i,s,t} = \alpha_{\text{route}(i)} + \lambda_{\text{hour}(t)} + \mathbf{X}_{i,s,t}\boldsymbol{\beta} + \varepsilon_{i,s,t}$$
+* **Fixed Effects**: Entity FE $\alpha_i$ (`route_id`, 268 routes) + Time FE $\lambda_t$ (`hour_of_day`, 24 hours), demeaned via `pyhdfe` (`N <= 2M`) or vectorized `np.bincount` alternating projections (`N > 2M`), with converged FE recovery (`max_delta < 1e-5`, up to 25 iterations).
+* **Estimation & Standard Errors**:
+  - **OLS** on full 34.6M population (`w_i = 1.0`, `N_train = 20,759,089`); **WLS** with weighted moments (`overall_r2`, `within_r2`, `std_coefficients`, `elasticities`) on IPS-weighted stratified subsamples.
+  - **Route-Clustered CRVE** (`cov_type="cluster"`): `statsmodels` for `N <= 2M`; exact chunked route-clustered meat matrix $\sum_g (\mathbf{X}_g^\top \mathbf{W}_g \hat{\mathbf{e}}_g)(\mathbf{X}_g^\top \mathbf{W}_g \hat{\mathbf{e}}_g)^\top$ with absorbed-FE degrees-of-freedom adjustment for `N > 2M`.
+* **Regressors**: All active non-collinear numeric features from `FeatureRegistry.benchmark_features` (excluding `hour_of_day`, `is_peak_hour`, `day_of_week`, and `segment_length_meters` to avoid FE/linear collinearity; adding `headway_deviation_is_missing` when `headway_deviation` contains `NULL`s; pruning rank-deficient columns via column-scaled Gram QR).
 
-### A. Econometric Baseline: Two-Way Fixed Effects (TWFE) Panel Regression
-* **Objective**: Measure causal, ceteris paribus marginal effects of exogenous infrastructure and weather shocks.
-* **Equation**:
-  $$\text{Delay}_{i,s,t} = \alpha_i + \gamma_t + \beta_1 \text{Precip}_t + \beta_2 \text{Temp}_t + \beta_3 \text{Signals}_s + \beta_4 \text{DedicatedROW}_s + \rho \, \text{PrevDelay}_{i,s-1,t} + \varepsilon_{i,s,t}$$
-* **Dependent Variable ($Y$)**: `arrival_delay_seconds`
-* **Entity Fixed Effects ($\alpha_i$)**: `route_id` (absorbing route-level unobserved heterogeneity)
-* **Time Fixed Effects ($\gamma_t$)**: `hour_of_day` (absorbing citywide diurnal traffic demand)
-* **Estimation Method**: Weighted Least Squares (WLS) using normalized Inverse Probability of Sampling (IPS) weights ($w_i$) to debias stratified sampling back to population proportions.
-* **Standard Error Clustering**: Clustered at `route_id` level using Huber-White HC1 covariance.
-* **Standardized Coefficients ($\beta^*_k$)**: Computed as $\beta^*_k = \beta_k \cdot (\sigma_{X_k} / \sigma_Y)$ to enable scale-free comparison across continuous and discrete regressors.
-* **Regressors ($X$)**:
-  - `precipitation_mm` (Rainfall elasticity)
-  - `temperature_c` (Thermal shock)
-  - `signalized_intersection_count` (Traffic signal friction)
-  - `segment_length_meters` (Distance exposure)
-  - `prev_stop_delay` (Autoregressive persistence)
-  - *Note: Invariant spatial features like `is_dedicated_right_of_way` and `lane_capacity` are absorbed by entity fixed effects in pure within-route estimators and evaluated via between-cohort pooled regressions.*
+### B. Machine Learning Benchmark: LightGBM & CatBoost (`src/models/gbm.py`, `src/core/config.py`)
+* **Target**: `delta_t_run` (primary) or `delta_t_run_pure` (ablation).
+* **Objective & Regularization**: Huber loss ($\delta = 120.0\text{s}$ for `delta_t_run`; $250.0\text{s}$ for `arrival_delay_seconds`), unconstrained by default (`use_monotone_constraints=False`), in-fold winsorization on `prev_stop_delay`, `prev2_stop_delay`, and `headway_deviation` (training targets are **never** winsorized), native `NaN` routing preserved, IPS `sample_weight` applied to both training and early-stopping validation (`eval_sample_weight` / `cb.Pool(..., weight=w_val)`).
+* **Validation**: Purged chronological 60/20/20 split with 30-min embargo, $\pm 4\text{h}$ boundary trip purging, and 45-min physical `vehicle_id` rotation purging (`verify_no_leakage()` audits both Train–Val and Val–Test boundaries for both `trip_id` and `vehicle_id`). Evaluation metrics in `benchmark_comparison.csv` / `benchmark_by_cohort.csv` use `test_*` columns (`test_mae`, `test_rmse`, `test_medae`, `test_p95_error`, `test_wape`, `test_r2`, and regime MAEs).
+* **Exact Canonical 24-Feature Vector (`FeatureRegistry.benchmark_features` in `src/core/config.py:171-198`)**:
+  1. `prev_stop_delay` (Operational Delay Propagation)
+  2. `signalized_intersection_count` (Infrastructure Bottlenecks)
+  3. `segment_length_meters` (Infrastructure Geometry)
+  4. `actual_path_length_meters` (Infrastructure Geometry)
+  5. `tortuosity_ratio` (Infrastructure Geometry)
+  6. `interchange_line_count` (Infrastructure Bottlenecks)
+  7. `is_metro_proximity` (Infrastructure Bottlenecks)
+  8. `is_dedicated_right_of_way` (Infrastructure Right-of-Way)
+  9. `is_study_corridor` (Infrastructure Corridor)
+  10. `trip_progress` (Operational Schedule Profile)
+  11. `headway_deviation` (Operational Dispatch Regularity)
+  12. `hour_of_day` (Temporal Congestion Peaks)
+  13. `day_of_week` (Temporal Day-to-Day)
+  14. `is_peak_hour` (Temporal Congestion Peaks)
+  15. `is_school_day` (Temporal Day-to-Day)
+  16. `is_public_holiday` (Temporal Day-to-Day)
+  17. `is_tram` (Operational Fleet Type)
+  18. `lane_capacity` (Infrastructure Geometry)
+  19. `precipitation_mm` (Meteorological Conditions)
+  20. `precip_lag_1h` (Meteorological Conditions)
+  21. `precip_3h_cumulative` (Meteorological Conditions)
+  22. `temperature_c` (Meteorological Conditions)
+  23. `wind_speed_ms` (Meteorological Conditions)
+  24. `freezing_rain_flag` (Meteorological Conditions)
 
-### B. Machine Learning Benchmark: Non-Linear Gradient Boosting (LightGBM & CatBoost)
-* **Objective**: Maximize out-of-sample predictive accuracy, capture non-linear thresholds, and detect multi-way feature interactions.
-* **Sample Weighting**: Ingests `inverse_sampling_weight` during training to ensure loss gradients reflect true network operating proportions.
-* **Robust Loss Objective**: Huber loss ($\delta=60.0\text{s}$) to prevent quadratic error inflation from extreme delay outliers.
-* **Feature Vector ($X$, 24 Active Features)**:
-  1. `prev_stop_delay` (Operational: Lag-1 delay persistence, winsorized $[p_{01}, p_{99}]$)
-  2. `signalized_intersection_count` (Infrastructure: Traffic lights)
-  3. `segment_length_meters` (Infrastructure: Inter-stop distance)
-  4. `actual_path_length_meters` (Infrastructure: Roadway travel distance)
-  5. `tortuosity_ratio` (Infrastructure: Road winding / curve index)
-  6. `interchange_line_count` (Infrastructure: Transfer hub connectivity)
-  7. `is_metro_proximity` (Infrastructure: Proximity to Metro M1/M2)
-  8. `is_dedicated_right_of_way` (Infrastructure: Physical right-of-way isolation)
-  9. `trip_progress` (Operational: Schedule progress along trip route)
-  10. `headway_deviation` (Operational: Dispatch bunching / gap irregularity, winsorized $[p_{01}, p_{99}]$)
-  11. `hour_of_day` (Temporal: Hour of day, 0–23)
-  12. `day_of_week` (Temporal: Day of week, 0–6)
-  13. `is_peak_hour` (Temporal: Peak period indicator)
-  14. `is_school_day` (Calendar: School operational day)
-  15. `is_public_holiday` (Calendar: Statutory holiday)
-  16. `is_tram` (Fleet: Rail vs. Rubber-tire vehicle mode)
-  17. `lane_capacity` (Infrastructure: Corridor mixed-traffic lanes)
-  18. `precipitation_mm` (Weather: Continuous rainfall depth)
-  19. `is_raining` (Weather: Binary rain state indicator)
-  20. `precip_lag_1h` (Weather: Preceding hour precipitation depth)
-  21. `precip_3h_cumulative` (Weather: 3-hour moving rainfall sum)
-  22. `temperature_c` (Weather: Ambient 2m temperature)
-  23. `wind_speed_ms` (Weather: Horizontal wind speed)
-  24. `relative_humidity` (Weather: Atmospheric humidity percentage)
-
-### C. Explainable AI (xAI) Delay Attribution & Counterfactuals
-* **TreeSHAP Attributions**: Computed across all benchmark features to calculate global beeswarm importance and local waterfall decompositions.
-* **Accumulated Local Effects (ALE)**: Continuous and discrete variables analyzed for non-linear tipping points:
-  - `prev_stop_delay`, `trip_progress`, `is_dedicated_right_of_way`, `signalized_intersection_count`, `segment_length_meters`, `precipitation_mm`, `temperature_c`, `headway_deviation`, `precip_lag_1h`, `precip_3h_cumulative`.
-* **DiCE Counterfactual Interventions**:
-  - **Actionable (Controllable by Transit Agency)**:
-    - `prev_stop_delay` (Upstream schedule recovery holding)
-    - `headway_deviation` (Dispatch interval regularization)
-    - `is_dedicated_right_of_way` (Bus lane allocation / dedicated track conversion)
-    - `signalized_intersection_count` (Transit Signal Priority green wave)
-  - **Immutable (Fixed Environmental & Physical Constraints)**:
-    - `hour_of_day`, `day_of_week`, `is_peak_hour`, `is_school_day`, `is_public_holiday`
-    - `temperature_c`, `precipitation_mm`, `is_raining`, `precip_lag_1h`, `precip_3h_cumulative`, `wind_speed_ms`, `relative_humidity`
-    - `segment_length_meters`, `actual_path_length_meters`, `tortuosity_ratio`, `is_tram`
+### C. Explainable AI (xAI) Suite (`src/xai/`)
+* **TreeSHAP (`shap_explainer.py`)**: Strictly out-of-sample held-out `test_df` evaluation (IPS-weighted, no extreme-event injection, no train fallback). Policy-domain group importance computed via exact Shapley coalition additivity $E_w[|\sum_{j \in G} \phi_j(x)|]$. Optional `coalesce_precipitation=True` merges `precip_lag_1h`, `precip_3h_cumulative`, and `freezing_rain_flag` into `precipitation_mm` for single-feature display.
+* **Accumulated Local Effects (`ale_curves.py`)**: Strictly held-out `test_df` with IPS-weighted Apley & Zhu bin-count centering, exact 2-level `[0, 1]` handling for binary indicators (`is_dedicated_right_of_way`), and width-normalized curvature tipping detection (`min_change_seconds` enforced).
+* **2D Dedicated ROW Interactions (`interactions.py`)**: Bus-only symmetric control (`is_tram = 0` in both arms), IPS-weighted, reporting honest signed slope buffering (`delta_mixed - delta_dedicated`) separately from `level_diff_at_shock_s` alongside exact TreeSHAP interaction matrices (`shap_interaction_matrix.csv`).
+* **Rule-Based Ceteris-Paribus Policy Sensitivity (`counterfactuals.py`)**: Perturbs actionable features (`prev_stop_delay`, `headway_deviation`, `is_dedicated_right_of_way` [strictly applicable to `ROW == 0 & is_tram == 0` buses], `signalized_intersection_count`) while holding immutable environmental/physical features fixed (`FeatureRegistry.immutable`). Reports honest signed ML single-link `delta_t_run` shifts and `pct_worsened` strictly separated from any exogenous upstream holding assumption (`exogenous_upstream_reduction_s`), and logs `dice_case_study_counterfactuals_found` transparently.
 
 ---
 
 ## 4. Ingestion & Auxiliary Source Schemas
 
 ### A. Track B Primary: Gold Stop Events
-* **Directory**: [`data/historian/gold/stop_events/date=YYYY-MM-DD/stop_events.parquet`](data/historian/gold/stop_events/)
-* **Format**: Date-partitioned Apache Parquet (Snappy compression)
-* **Scale**: **2,639,240 stop events** across **103,450 complete trips** (5 days, Oct 18–22, 2026).
-* **Generation**: Linearly interpolated from Silver kinematic trajectories matched against active scheduled GTFS trips.
+* **Directory**: `data/historian/gold/stop_events/date=YYYY-MM-DD/stop_events.parquet`
+* **Format**: Date-partitioned Snappy Parquet (22 columns; **42,817,402** stop events [`42.82M`, `38,942,675` `STOPPED`] across **1,687,242** service-dated trips over 61 days, Oct 18–Dec 17, 2026)
+* **Generation**: Linearly interpolated from Silver trajectories matched to active GTFS schedules using ZTM wall-clock day-offset + fold UTC conversion (DST-safe).
 
-| Field Name | PyArrow Type | Description |
+| Field Name | Parquet / DuckDB Type | Description |
 | :--- | :--- | :--- |
-| `trip_id` | `STRING` | Unique scheduled GTFS trip identifier |
-| `route_id` | `STRING` | Transit line number (e.g., `'1'`, `'175'`) |
-| `vehicle_id` | `STRING` | Physical vehicle identifier |
-| `stop_id` | `STRING` | Stop post identifier |
-| `stop_sequence` | `INT32` | Stop sequence integer |
-| `scheduled_arrival_time` | `INT64` | Scheduled arrival epoch seconds |
-| `observed_arrival_time` | `INT64` | Reconstructed observed arrival epoch seconds |
-| `arrival_delay_seconds` | `FLOAT` | Arrival delay delta in seconds ($>0$ late, $<0$ early) |
-| `scheduled_departure_time` | `INT64` | Scheduled departure epoch seconds |
-| `observed_departure_time` | `INT64` | Reconstructed observed departure epoch seconds |
-| `departure_delay_seconds` | `FLOAT` | Departure delay delta in seconds |
-| `delta_t_run` | `FLOAT` | Link traversal running delay: $\Delta t_{arr, s} - \Delta t_{dep, s-1}$ |
-| `delta_t_dwell` | `FLOAT` | Stop dwell delay: $\Delta t_{dep, s} - \Delta t_{arr, s}$ |
-| `observed_run_time_s` | `FLOAT` | Elapsed travel time between consecutive stops |
-| `is_interpolated` | `BOOLEAN` | `true` if arrival was linearly interpolated between fixes |
-| `interpolation_gap_seconds`| `FLOAT` | Temporal gap between trajectory fixes surrounding the stop |
-| `date` | `STRING` | Service date string (`'YYYY-MM-DD'`) |
+| `service_date` | `VARCHAR` | GTFS operating service date (`'YYYY-MM-DD'`) |
+| `trip_id` | `VARCHAR` | Matched GTFS trip identifier |
+| `route_id` | `VARCHAR` | Transit line number (e.g., `'1'`, `'175'`, `'N42'`) |
+| `brigade` | `VARCHAR` | ZTM vehicle duty / brigade code |
+| `vehicle_number` | `VARCHAR` | Physical vehicle fleet identifier |
+| `vehicle_type` | `VARCHAR` | `'bus'` or `'tram'` |
+| `stop_sequence` | `INTEGER` | Stop sequence index along trip |
+| `stop_id` | `VARCHAR` | Stop post / Zbiorkom stop slug identifier |
+| `stop_name` | `VARCHAR` | Official stop name |
+| `scheduled_arrival_utc` | `BIGINT` | Scheduled arrival Unix epoch seconds (UTC) |
+| `scheduled_departure_utc` | `BIGINT` | Scheduled departure Unix epoch seconds (UTC) |
+| `actual_arrival_utc` | `BIGINT` | Reconstructed observed arrival Unix epoch seconds (UTC) |
+| `actual_departure_utc` | `BIGINT` | Reconstructed observed departure Unix epoch seconds (UTC) |
+| `arrival_delay_seconds` | `INTEGER` | Observed minus scheduled arrival time (seconds) |
+| `departure_delay_seconds` | `INTEGER` | Observed minus scheduled departure time (seconds) |
+| `dwell_seconds` | `INTEGER` | Observed stop dwell duration (seconds) |
+| `zbk_forecast_delay_s` | `INTEGER` | Concurrent Zbiorkom GTFS-RT forecast delay (seconds) |
+| `forecast_error_s` | `INTEGER` | `arrival_delay_seconds - zbk_forecast_delay_s` (seconds) |
+| `event_type` | `VARCHAR` | Stop observation classification (`'STOPPED'`, `'PASSED'`, `'MISSED'`) |
+| `confidence` | `VARCHAR` | Reconstruction confidence (`'HIGH'`, `'MEDIUM'`, `'LOW'`) |
+| `min_distance_to_stop_m` | `FLOAT` | Closest GPS trajectory approach distance to stop post (meters) |
+| `date` | `DATE` | Hive partition date |
 
 ---
 
 ### B. Track B Primary: Silver Kinematic Trajectories
-* **Directory**: [`data/historian/silver/trajectories/date=YYYY-MM-DD/trajectories.parquet`](data/historian/silver/trajectories/)
-* **Format**: Date-partitioned Apache Parquet
-* **Scale**: **38,214,890 GPS fixes** (5 days, Oct 18–22, 2026).
-* **Processing**: Deduplicated, Europe/Warsaw localized, with kinematic velocity ($v = \Delta d / \Delta t$) and acceleration ($a = \Delta v / \Delta t$) computation.
+* **Directory**: `data/historian/silver/date=YYYY-MM-DD/trajectories.parquet`
+* **Format**: Date-partitioned Snappy Parquet (17 columns; **485,906,046** cleaned GPS fixes [`485.9M`] across 61 days)
+* **Processing**: Deduplicated, stale-transponder filtered (`<= 300s`), DST-resolved, ±3h UTC midnight-stitched across adjacent daily partitions to recover `00:00–02:00` night-bus trajectories without cross-day duplicates, with vectorized kinematic speed computation.
 
-| Field Name | PyArrow Type | Description |
+| Field Name | Parquet / DuckDB Type | Description |
 | :--- | :--- | :--- |
-| `trip_id` | `STRING` | Scheduled trip identifier |
-| `route_id` | `STRING` | Transit line identifier |
-| `vehicle_id` | `STRING` | Unique physical vehicle tracking code |
+| `service_date` | `VARCHAR` | Owning GTFS service date (`'YYYY-MM-DD'`) |
+| `vehicle_type` | `VARCHAR` | `'bus'` or `'tram'` |
+| `vehicle_number` | `VARCHAR` | Physical fleet number |
+| `route_id` | `VARCHAR` | Transit line identifier |
+| `brigade` | `VARCHAR` | ZTM duty / brigade code |
 | `lat` | `DOUBLE` | WGS84 latitude |
 | `lon` | `DOUBLE` | WGS84 longitude |
-| `timestamp` | `INT64` | Observation epoch seconds |
-| `velocity_kmh` | `DOUBLE` | Trajectory velocity in km/h |
-| `acceleration_ms2` | `DOUBLE` | Longitudinal acceleration in $\text{m/s}^2$ |
-| `distance_from_prev_m` | `DOUBLE` | Euclidean distance from previous fix (meters) |
-| `time_gap_s` | `INT64` | Time delta between fixes (seconds) |
+| `gps_timestamp_utc` | `BIGINT` | Vehicle GPS observation epoch seconds (UTC) |
+| `gps_time_str` | `VARCHAR` | Original local timestamp string from Warsaw City API |
+| `tick_ts` | `BIGINT` | 10-second wall-clock poll tick epoch seconds (UTC) |
+| `delta_t_s` | `FLOAT` | Elapsed seconds since previous GPS fix for the same vehicle |
+| `delta_d_m` | `FLOAT` | Great-circle displacement from previous fix (meters) |
+| `speed_mps` | `FLOAT` | Instantaneous kinematic speed `delta_d_m / delta_t_s` (m/s) |
+| `is_static` | `BOOLEAN` | `true` if vehicle is stationary (at stop or red light) |
+| `n_ticks_seen` | `INTEGER` | Count of 10s polling ticks observing this stationary/deduplicated fix |
+| `matched_trip_id` | `VARCHAR` | Assigned static GTFS `trip_id` |
+| `date` | `DATE` | Hive partition date |
 
 ---
 
-### C. Track A Baseline: Raw Partitioned Transit Telemetry
-* **Directory**: [`data/raw/year=YYYY/month=MM/day=DD/*.parquet`](data/raw/)
-* **Format**: Hive-partitioned Apache Parquet (Snappy compression, strict PyArrow schema)
-* **Scale**: **24,395,598 raw GTFS-RT records** (14 days, Oct 4–17, 2026).
+### C. Track A Legacy Baseline: Raw Partitioned GTFS-RT Telemetry
+* **Directory**: `data/raw/year=YYYY/month=MM/day=DD/*.parquet`
+* **Scale**: 24,395,598 frozen baseline GTFS-RT records (Oct 4–17, 2026).
 
 | Field Name | PyArrow Type | Description |
 | :--- | :--- | :--- |
-| `feed_timestamp` | `INT64` | Unix epoch seconds when the GTFS-RT feed was produced |
-| `trip_id` | `STRING` | Trip identifier corresponding to static timetable |
-| `route_id` | `STRING` | Public line identifier (e.g., `'17'`, `'190'`) |
+| `feed_timestamp` | `INT64` | Unix epoch seconds when GTFS-RT feed was produced |
+| `trip_id` | `STRING` | Static GTFS trip identifier |
+| `route_id` | `STRING` | Public line identifier |
 | `start_date` | `STRING` | Scheduled trip start date (`'YYYYMMDD'`) |
 | `start_time` | `STRING` | Scheduled trip start time (`'HH:MM:SS'`) |
-| `vehicle_id` | `STRING` | Unique physical vehicle tracker code |
-| `stop_sequence` | `INT32` | Stop sequence integer |
-| `stop_id` | `STRING` | Identifier of current stop |
-| `arrival_delay_seconds` | `INT32` | Delay in seconds at arrival (negative = early, positive = late) |
-| `departure_delay_seconds`| `INT32` | Delay in seconds at departure |
-| `rt_arrival_time` | `INT64` | Real-time estimated arrival Unix timestamp |
-| `rt_departure_time` | `INT64` | Real-time estimated departure Unix timestamp |
-| `record_ingested_at` | `STRING` | UTC ISO-8601 ingestion audit timestamp |
-| *Partition: `year`* | `INT64` | Hive partition year (e.g., `2026`) |
-| *Partition: `month`* | `INT64` | Hive partition month (e.g., `10`) |
-| *Partition: `day`* | `STRING` | Hive partition day (e.g., `'04'`) |
+| `vehicle_id` | `STRING` | Vehicle tracker code |
+| `stop_sequence` | `INT32` | Stop sequence index |
+| `stop_id` | `STRING` | Stop identifier |
+| `arrival_delay_seconds` | `INT32` | Forecast/observed arrival delay (seconds) |
+| `departure_delay_seconds` | `INT32` | Forecast/observed departure delay (seconds) |
+| `rt_arrival_time` | `INT64` | Estimated arrival Unix epoch seconds |
+| `rt_departure_time` | `INT64` | Estimated departure Unix epoch seconds |
+| `record_ingested_at` | `STRING` | UTC ISO-8601 ingestion timestamp |
+| *Partitions: `year`, `month`, `day`* | `INT64` / `STRING` | Hive date partition keys |
 
 ---
 
-### D. Synoptic Weather Telemetry (IMGW-PIB)
-* **File Path**: [`data/processed/imgw_weather_hourly.parquet`](data/processed/imgw_weather_hourly.parquet)
-* **Source**: Official IMGW-PIB Synoptic Weather Stations (*Warszawa-Okęcie* WMO `12375` & *Warszawa-Bielany* `352200380`).
+### D. Synoptic Weather Telemetry (Open-Meteo & IMGW-PIB)
+* **File Path**: [`data/processed/imgw_weather_hourly.parquet`](data/processed/imgw_weather_hourly.parquet) (`2,523` hourly rows, `2026-09-01` – `2026-12-17`)
+* **Provenance**: Combines official IMGW-PIB synoptic station records (*Warszawa-Okęcie* WMO `12375`: `720` `imgw_synop` rows + `3` `imgw_live` rows) and Open-Meteo ERA5/IFS hourly archive (`1,800` `open_meteo` rows, `wind_speed_unit=ms`). During feature-mart fusion (`v_weather`), rows are deduplicated by source priority (`imgw_live`/`imgw_synop` > `open_meteo`) before computing derived `is_raining`, `rain_intensity_category` (`INTEGER 0–3`), `precip_lag_1h`, and `precip_3h_cumulative`.
 
-| Column Name | Type | Description |
+| Column Name | DuckDB Type | Description |
 | :--- | :--- | :--- |
-| `station_id` | `VARCHAR` | Official station identifier |
-| `station_name` | `VARCHAR` | Weather station name (e.g., `'WARSZAWA-OKECIE'`) |
-| `timestamp` | `TIMESTAMP` | Exact observation timestamp |
-| `timestamp_bucket` | `TIMESTAMP` | Hourly-truncated timestamp for join linkage |
-| `temperature_c` | `DOUBLE` | Air temperature at 2 meters altitude (°C) |
-| `relative_humidity` | `DOUBLE` | Relative air humidity percentage (%) |
-| `precipitation_mm` | `DOUBLE` | Total precipitation depth past hour (mm) |
-| `is_raining` | `BIGINT` | Binary rain indicator: `1` if `precipitation_mm > 0`, else `0` |
-| `rain_intensity_category` | `VARCHAR` | Rain classification: `'none'`, `'light'`, `'moderate'`, `'heavy'` |
-| `precip_lag_1h` | `DOUBLE` | Preceding 1-hour precipitation depth ($t-1$, mm) |
-| `precip_3h_cumulative` | `DOUBLE` | Moving 3-hour cumulative rainfall ($t-3 \to t$, mm) |
-| `wind_speed_ms` | `DOUBLE` | Mean horizontal wind speed (m/s) |
-| `pressure_hpa` | `DOUBLE` | Atmospheric pressure reduced to sea level (hPa) |
-| `freezing_rain_flag` | `BOOLEAN` | Indicator for freezing precipitation / icy road risk |
-| `visibility_m` | `DOUBLE` | Horizontal atmospheric visibility (meters) |
+| `station_id` | `VARCHAR` | Station identifier (`'12375'` / `'352200375'`) |
+| `station_name` | `VARCHAR` | Station label (e.g., `'Warszawa-Okęcie'`) |
+| `timestamp` | `TIMESTAMP` | Local Warsaw hourly timestamp |
+| `timestamp_bucket` | `TIMESTAMP` | Hourly-truncated join key |
+| `temperature_c` | `DOUBLE` | 2m ambient air temperature (°C) |
+| `relative_humidity` | `DOUBLE` | Relative humidity (%) |
+| `precipitation_mm` | `DOUBLE` | Hourly precipitation depth (mm/h) |
+| `wind_speed_ms` | `DOUBLE` | 10m horizontal wind speed strictly in **m/s** |
+| `pressure_hpa` | `DOUBLE` | Sea-level atmospheric pressure (hPa) |
+| `freezing_rain_flag` | `BOOLEAN` | Icing / freezing precipitation indicator |
+| `visibility_m` | `DOUBLE` | Horizontal visibility (meters) |
+| `source` | `VARCHAR` | Provenance tag: `'imgw_live'`, `'imgw_synop'`, or `'open_meteo'` |
+| `wind_speed_unit` | `VARCHAR` | Explicit wind unit audit tag (`'ms'`) |
 
 ---
 
-### E. Corridor Road Topology & Infrastructure (OSMnx)
-* **File Path**: [`data/processed/osm_corridor_segments.parquet`](data/processed/osm_corridor_segments.parquet)
-* **Source**: OpenStreetMap road network extracted via OSMnx, covering 10,081 stop-to-stop links and 4,179 traffic signals across Warsaw.
+### E. Citywide & Corridor Road/Rail Topology (OSM + GTFS Shapes)
+* **File Path**: [`data/processed/osm_corridor_segments.parquet`](data/processed/osm_corridor_segments.parquet) (`10,081` stop-to-stop links × 14 columns)
+* **Source**: Citywide stop-to-stop topology combining Warsaw GTFS `shapes.txt` metric centerline projection (cosine-scaled Warsaw coordinates, loop-safe contiguous snapping, `tortuosity_ratio <= 3.0`) with **35,295 cached Warsaw OpenStreetMap ways** (`bus:lanes`, `bus:lanes:forward/backward`, `lanes:bus`, `lanes:psv`, `highway=busway`, `lanes` [`87.0%` OSM coverage], `railway=tram` / `embedded_rails` [`99.12%` segregated trams vs. `0.88%` street-running mixed-traffic trams], and `highway=traffic_signals`), covering **12 focal Warsaw study corridors**: `al_jana_pawla_ii`, `al_jerozolimskie`, `gorczewska`, `marszalkowska`, `modlinska`, `prosta_kasprzaka`, `pulawska`, `radzyminska`, `towarowa_okopowa`, `trasa_lazienkowska`, `trasa_wz`, and `wislostrada`.
 
-| Column Name | Type | Description |
+| Column Name | DuckDB Type | Description |
 | :--- | :--- | :--- |
-| `edge_id` | `VARCHAR` | Unique corridor edge identifier (e.g., `'pulawska_edge_001'`) |
-| `corridor_name` | `VARCHAR` | Radial corridor name (`'Puławska'`, `'Aleje Jerozolimskie'`, `'Trasa W-Z'`, `'Towarowa / Okopowa'`) |
-| `stop_id_prev` | `VARCHAR` | Upstream transit stop ID |
-| `stop_id_curr` | `VARCHAR` | Downstream transit stop ID |
-| `stop_name_prev` | `VARCHAR` | Upstream stop official name |
-| `stop_name_curr` | `VARCHAR` | Downstream stop official name |
-| `segment_length_meters` | `DOUBLE` | Straight-line distance between stops (m) |
-| `actual_path_length_meters`| `DOUBLE` | Actual road centerline traversal distance (m) |
-| `tortuosity_ratio` | `DOUBLE` | Sinuosity / tortuosity ratio ($\ge 1.0$) |
-| `is_dedicated_right_of_way`| `BOOLEAN`| Physical lane isolation (tram reservation or bus lane) |
-| `signalized_intersection_count` | `BIGINT` | Number of traffic signal heads along the segment |
-| `lane_capacity` | `BIGINT` | Number of general traffic travel lanes |
+| `edge_id` | `VARCHAR` | Unique segment key |
+| `corridor_name` | `VARCHAR` | Focal study corridor slug (12 corridors) or `NULL` outside focal corridors |
+| `stop_id_prev` | `VARCHAR` | Upstream static GTFS stop ID |
+| `stop_id_curr` | `VARCHAR` | Downstream static GTFS stop ID |
+| `stop_name_prev` | `VARCHAR` | Upstream stop name |
+| `stop_name_curr` | `VARCHAR` | Downstream stop name |
+| `slug_prev` | `VARCHAR` | Track B Zbiorkom upstream stop slug (priority join key) |
+| `slug_curr` | `VARCHAR` | Track B Zbiorkom downstream stop slug (priority join key) |
+| `segment_length_meters` | `DOUBLE` | Straight-line geodesic inter-stop distance (meters) |
+| `actual_path_length_meters` | `DOUBLE` | Metric GTFS shape centerline path distance (meters) |
+| `tortuosity_ratio` | `DOUBLE` | Path sinuosity ratio $\in [1.0, 3.0]$ |
+| `is_dedicated_right_of_way` | `BOOLEAN` | True OSM-derived segregation (bus lanes / busways / segregated tramways) |
+| `signalized_intersection_count` | `BIGINT` | OSM traffic signals along segment (metric buffer projection) |
+| `lane_capacity` | `BIGINT` | Vehicular lane count from OSM `lanes` tag |
 
 ---
 
 ### F. Polish Calendar & Statutory Holidays
-* **File Path**: [`data/processed/calendar_lookup.parquet`](data/processed/calendar_lookup.parquet)
-* **Source**: Programmatically generated according to Polish statutory law (*Ustawa o dniach wolnych od pracy*) and the Ministry of National Education (*MEN*) school calendars.
+* **File Path**: [`data/processed/calendar_lookup.parquet`](data/processed/calendar_lookup.parquet) (`1,461` days, `2024-01-01` – `2027-12-31`)
+* **Source**: `src/core/polish_calendar.py` (*Ustawa o dniach wolnych od pracy* — including statutory Christmas Eve / *Wigilia* `Dec 24` effective `year >= 2025` — and Mazovia Voivodeship MEN school calendars).
 
-| Column Name | Type | Description |
+| Column Name | DuckDB Type | Description |
 | :--- | :--- | :--- |
-| `calendar_date` | `VARCHAR` | Date string in ISO format (`'YYYY-MM-DD'`) |
-| `is_school_day` | `BIGINT` | `1` if schools are in session; `0` during summer/winter breaks |
-| `is_public_holiday` | `BIGINT` | `1` on statutory public holidays |
+| `calendar_date` | `VARCHAR` | ISO date string (`'YYYY-MM-DD'`) |
+| `is_school_day` | `BIGINT` | `1` when Mazovia public schools are in session |
+| `is_public_holiday` | `BIGINT` | `1` on statutory Polish public holidays (incl. Dec 24 from 2025+) |
 | `is_holiday_eve` | `BIGINT` | `1` on days preceding a statutory holiday |
 
 ---
 
 ### G. Transit Stop Interchanges & Metro Proximity
-* **File Path**: [`data/processed/transit_stop_interchanges.parquet`](data/processed/transit_stop_interchanges.parquet)
-* **Source**: Graph topology derived from Static GTFS stop coordinate registry and Warsaw Metro station portals (M1 / M2).
+* **File Path**: [`data/processed/transit_stop_interchanges.parquet`](data/processed/transit_stop_interchanges.parquet) (`6,894` stops × 6 columns)
+* **Source**: `src/exogenous/interchange.py` derived from Static GTFS stops/trips and 39 Warsaw Metro M1/M2 station portals.
 
-| Column Name | Type | Description |
+| Column Name | DuckDB Type | Description |
 | :--- | :--- | :--- |
 | `stop_id` | `VARCHAR` | GTFS stop identifier |
-| `stop_name` | `VARCHAR` | Official stop name (e.g., `'Centrum 01'`, `'Metro Politechnika 03'`) |
-| `interchange_line_count` | `BIGINT` | Total count of distinct bus and tram lines stopping at this platform |
-| `is_metro_proximity` | `BIGINT` | `1` if Euclidean distance to nearest Metro entrance $\le 300\text{m}$ |
-| `min_dist_to_metro_m` | `DOUBLE` | Exact walking/Euclidean distance to nearest Metro station portal (meters) |
-| `is_major_transfer_hub` | `BIGINT` | `1` if stop serves $\ge 5$ distinct transit routes |
+| `stop_name` | `VARCHAR` | Official stop name |
+| `interchange_line_count` | `BIGINT` | Distinct bus/tram lines serving the stop platform |
+| `is_metro_proximity` | `BIGINT` | `1` if haversine distance to nearest Metro M1/M2 portal $\le 300\text{m}$ |
+| `min_dist_to_metro_m` | `DOUBLE` | Great-circle distance to closest Metro M1/M2 station (meters) |
+| `is_major_transfer_hub` | `BIGINT` | Composite indicator: `1` if stop serves **$\ge 10$ distinct routes** OR `is_metro_proximity == 1` |
 
 ---
 
 ## 5. SQL Reference: Querying the Datasets with DuckDB
 
-You can query all schemas directly without loading them into memory using [DuckDB](https://duckdb.org):
-
-### Querying the Observed Master Analysis Table
+### Querying the Observed Master Feature Mart (Track B)
 ```sql
--- Query Track B master analysis table for rain vs dry delay disparity across cohorts
 SELECT
     transit_cohort,
     is_raining,
     COUNT(*) AS total_observations,
-    ROUND(AVG(arrival_delay_seconds), 1) AS mean_delay_seconds,
-    ROUND(MEDIAN(arrival_delay_seconds), 1) AS median_delay_seconds,
+    ROUND(AVG(delta_t_run), 2) AS mean_delta_t_run_s,
+    ROUND(AVG(delta_t_run_pure), 2) AS mean_delta_t_run_pure_s,
+    ROUND(AVG(arrival_delay_seconds), 1) AS mean_arrival_delay_s,
     ROUND(AVG(CASE WHEN is_dedicated_right_of_way THEN 1.0 ELSE 0.0 END) * 100, 1) AS pct_dedicated_row
-FROM read_parquet('data/processed/feature_mart_observed.parquet')
+FROM read_parquet('data/historian/processed/feature_mart_observed.parquet')
 GROUP BY transit_cohort, is_raining
 ORDER BY transit_cohort, is_raining;
 ```
 
 ### Querying the Gold Reconstructed Stop Events
 ```sql
--- Inspect daily stop event volume and mean delay in the Gold tier
 SELECT
-    date,
+    service_date,
     COUNT(*) AS stop_events,
-    COUNT(DISTINCT trip_id) AS complete_trips,
+    COUNT(DISTINCT trip_id) AS distinct_trips,
     COUNT(DISTINCT route_id) AS routes_served,
-    ROUND(AVG(arrival_delay_seconds), 1) AS mean_delay_seconds,
-    ROUND(AVG(CASE WHEN is_interpolated THEN 1.0 ELSE 0.0 END) * 100, 2) AS pct_interpolated
-FROM read_parquet('data/historian/gold/stop_events/*/*.parquet')
-GROUP BY date
-ORDER BY date;
+    ROUND(AVG(arrival_delay_seconds), 1) AS mean_arrival_delay_s,
+    ROUND(AVG(CASE WHEN event_type = 'STOPPED' THEN 1.0 ELSE 0.0 END) * 100, 2) AS pct_stopped
+FROM read_parquet('data/historian/gold/stop_events/date=*/stop_events.parquet')
+GROUP BY service_date
+ORDER BY service_date;
 ```

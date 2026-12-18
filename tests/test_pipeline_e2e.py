@@ -79,7 +79,7 @@ class TestPipelineE2E(unittest.TestCase):
         df_bench = pd.read_csv(bench_res["summary_csv"])
         self.assertGreaterEqual(len(df_bench), 3)
         self.assertIn("model", df_bench.columns)
-        self.assertIn("val_mae", df_bench.columns)
+        self.assertIn("test_mae", df_bench.columns)
 
     def test_cli_execution_benchmark_stage(self):
         """Verify full subprocess execution of CLI for benchmark stage."""

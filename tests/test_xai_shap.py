@@ -182,6 +182,20 @@ class TestXAIShap(unittest.TestCase):
         self.assertTrue(os.path.exists(cmp_path))
         self.assertGreater(os.path.getsize(cmp_path), 5000)
 
+    def test_true_coalition_group_attribution_and_ips_weights(self):
+        """Verify grouped SHAP uses true coalition E[|sum phi_j|] and respects IPS weights."""
+        explainer = TreeSHAPExplainer(self.model, self.features)
+        # Synthetic canceling pair in same group: E[|phi_a + phi_b|] must be strictly < E[|phi_a|] + E[|phi_b|]
+        explainer.X_explained = pd.DataFrame({"segment_length_meters": [1.0, 2.0], "actual_path_length_meters": [1.0, 2.0], "prev_stop_delay": [5.0, 10.0]})
+        explainer.shap_values = np.array([[5.0, -4.0, 3.0], [-5.0, 4.0, 6.0]], dtype=float)
+        explainer._sample_weights = np.array([1.0, 3.0], dtype=float)
+
+        grp = explainer.get_feature_group_attribution().set_index("group")
+        # Infrastructure Geometry coalition: |5 + (-4)| = 1.0 for both rows -> 1.0 (NOT 5 + 4 = 9.0!)
+        self.assertAlmostEqual(grp.loc["Infrastructure Geometry", "mean_abs_shap"], 1.0, places=6)
+        # Operational Delay Propagation weighted mean: (1*3 + 3*6) / 4 = 5.25
+        self.assertAlmostEqual(grp.loc["Operational Delay Propagation", "mean_abs_shap"], 5.25, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

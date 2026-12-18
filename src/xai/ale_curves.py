@@ -52,20 +52,24 @@ class ALENonLinearDetector:
         data: pd.DataFrame,
         n_bins: int = 25,
         grid_type: str = "quantile",
+        sample_weight: Optional[Any] = None,
     ) -> pd.DataFrame:
         """
-        Compute 1D Accumulated Local Effects curve for feature_name.
+        Compute 1D Accumulated Local Effects curve for feature_name with Apley & Zhu
+        weighted bin-count centering and exact 2-level handling for binary features.
 
         Parameters
         ----------
         feature_name : str
             Feature to analyze.
         data : pd.DataFrame
-            Evaluation dataset.
+            Evaluation dataset (strictly held-out test partition).
         n_bins : int
             Number of intervals (default 25).
         grid_type : str
             'quantile' (equal frequency) or 'uniform' (equal width).
+        sample_weight : array-like, optional
+            Optional IPS observation weights aligned with rows of data.
 
         Returns
         -------
@@ -75,7 +79,7 @@ class ALENonLinearDetector:
         if feature_name not in data.columns:
             raise KeyError(f"Feature '{feature_name}' not present in dataframe.")
 
-        # Ensure X_base and vals share the exact same row index by dropping NaNs in feature_name together
+        # Ensure X_base, vals, and weights share the exact same row index
         valid_rows = data[feature_name].notna()
         eval_cols = self.feature_cols if self.feature_cols else list(data.columns)
         active_cols = [c for c in eval_cols if c in data.columns]
@@ -89,14 +93,22 @@ class ALENonLinearDetector:
         else:
             X_base = data.loc[valid_rows, active_cols].copy()
 
-        # Handle booleans and categoricals
+        w_valid = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=float).ravel()
+            if len(w_arr) == len(data):
+                w_sub = w_arr[valid_rows.to_numpy()]
+                if len(w_sub) > 0 and float(np.sum(w_sub)) > 0.0:
+                    w_valid = w_sub
+
+        # Preserve category dtypes and native NaNs for LightGBM/CatBoost; only cast booleans/objects
         for c in X_base.columns:
-            if X_base[c].dtype == bool:
+            if X_base[c].dtype == bool or str(X_base[c].dtype) == "boolean":
                 X_base[c] = X_base[c].astype(float)
             elif str(X_base[c].dtype) == "category":
-                X_base[c] = X_base[c].cat.codes.astype(float)
+                continue
             elif X_base[c].dtype == object:
-                X_base[c] = pd.to_numeric(X_base[c], errors="coerce").fillna(0.0)
+                X_base[c] = pd.to_numeric(X_base[c], errors="coerce")
 
         vals = X_base[feature_name].to_numpy(dtype=float)
         if len(vals) == 0 or np.var(vals) < 1e-9:
@@ -114,7 +126,44 @@ class ALENonLinearDetector:
                 }
             )
 
-        # Generate grid boundaries with special support for zero-inflated features (e.g. precipitation)
+        unique_vals = np.sort(np.unique(vals))
+        is_binary = len(unique_vals) == 2
+
+        if is_binary:
+            # Exact 2-level binary effect: no artificial fractional interior bins
+            z_low, z_high = float(unique_vals[0]), float(unique_vals[1])
+            grid = np.array([z_low, z_high], dtype=float)
+            sub_low = X_base.copy()
+            sub_low[feature_name] = z_low
+            sub_high = X_base.copy()
+            sub_high[feature_name] = z_high
+            diffs = np.asarray(self.model.predict(sub_high), dtype=float) - np.asarray(
+                self.model.predict(sub_low), dtype=float
+            )
+            if w_valid is not None:
+                delta_effect = float(np.average(diffs, weights=w_valid))
+                p_high = float(np.average(vals == z_high, weights=w_valid))
+            else:
+                delta_effect = float(np.mean(diffs))
+                p_high = float(np.mean(vals == z_high))
+            ale = np.array([0.0, delta_effect], dtype=float)
+            # Exact weighted centering: (1 - p_high) * 0 + p_high * delta_effect
+            center_constant = p_high * delta_effect
+            ale_centered = ale - center_constant
+            slope = delta_effect / max(z_high - z_low, 1e-9)
+            n_low = int(np.sum(vals == z_low))
+            n_high = int(np.sum(vals == z_high))
+            return pd.DataFrame(
+                {
+                    "grid_val": grid,
+                    "ale": ale,
+                    "ale_centered": ale_centered,
+                    "local_slope": np.array([slope, slope], dtype=float),
+                    "bin_count": np.array([n_low, n_high], dtype=int),
+                }
+            )
+
+        # Generate grid boundaries with special support for zero-inflated continuous features
         zero_frac = float(np.mean(vals == 0.0))
         pos_vals = vals[vals > 0.0]
         if grid_type == "quantile" and zero_frac > 0.5 and len(pos_vals) >= 3:
@@ -125,20 +174,17 @@ class ALENonLinearDetector:
                 )
                 grid = np.unique(np.concatenate([[0.0], pos_q]))
             else:
-                grid = np.linspace(0.0, float(pos_vals.max()), 5)
+                grid = np.unique(np.array([0.0, float(pos_vals.max())], dtype=float))
         elif grid_type == "quantile":
-            if len(np.unique(vals)) > 15:
+            if len(unique_vals) > 15:
                 p01, p99 = float(np.quantile(vals, 0.01)), float(np.quantile(vals, 0.99))
-                if p99 > p01:
-                    vals_for_grid = np.clip(vals, p01, p99)
-                else:
-                    vals_for_grid = vals
+                vals_for_grid = np.clip(vals, p01, p99) if p99 > p01 else vals
             else:
                 vals_for_grid = vals
             quantiles = np.linspace(0, 1, n_bins + 1)
             raw_grid = np.quantile(vals_for_grid, quantiles)
             grid = np.unique(raw_grid)
-            if len(grid) < 3 and len(np.unique(vals)) > 2:
+            if len(grid) < 3 and len(unique_vals) > 2:
                 grid = np.linspace(vals_for_grid.min(), vals_for_grid.max(), max(n_bins, 5))
         else:
             grid = np.linspace(vals.min(), vals.max(), n_bins + 1)
@@ -146,6 +192,7 @@ class ALENonLinearDetector:
         K = len(grid) - 1
         ale_diffs = []
         bin_counts = []
+        bin_weights = []
 
         for k in range(K):
             z_low, z_high = grid[k], grid[k + 1]
@@ -161,22 +208,34 @@ class ALENonLinearDetector:
                 sub = X_base[mask].copy()
 
                 sub[feature_name] = z_high
-                pred_high = self.model.predict(sub)
+                pred_high = np.asarray(self.model.predict(sub), dtype=float)
 
                 sub[feature_name] = z_low
-                pred_low = self.model.predict(sub)
+                pred_low = np.asarray(self.model.predict(sub), dtype=float)
 
-                diff = float(np.mean(pred_high - pred_low))
+                if w_valid is not None:
+                    w_k = w_valid[mask]
+                    w_k_sum = float(np.sum(w_k))
+                    diff = float(np.average(pred_high - pred_low, weights=w_k)) if w_k_sum > 0 else float(np.mean(pred_high - pred_low))
+                    bin_weights.append(w_k_sum)
+                else:
+                    diff = float(np.mean(pred_high - pred_low))
+                    bin_weights.append(float(n_k))
                 ale_diffs.append(diff)
             else:
                 ale_diffs.append(0.0)
+                bin_weights.append(0.0)
 
         # Cumulative sum of local differences
         ale = np.concatenate([[0.0], np.cumsum(ale_diffs)])
 
-        # Interpolate ALE to data points for centering
-        ale_interpolated = np.interp(vals, grid, ale)
-        center_constant = float(np.mean(ale_interpolated))
+        # Apley & Zhu (2020) weighted bin-count centering over bin midpoints
+        bw_arr = np.asarray(bin_weights, dtype=float)
+        bin_mid_ale = 0.5 * (ale[:-1] + ale[1:])
+        if float(np.sum(bw_arr)) > 0.0:
+            center_constant = float(np.average(bin_mid_ale, weights=bw_arr))
+        else:
+            center_constant = float(np.mean(ale))
         ale_centered = ale - center_constant
 
         # Compute local slopes dALE/dx
@@ -244,23 +303,29 @@ class ALENonLinearDetector:
         dx[dx == 0] = 1e-9
         slopes = np.diff(y) / dx
 
-        # Second differences (curvature / inflection)
+        # Normalized second derivative (curvature d^2 ALE / dx^2) accounting for uneven quantile widths
+        dx_mid = np.maximum(0.5 * (dx[:-1] + dx[1:]), 1e-9)
         d_slopes = np.diff(slopes)
-        abs_d_slopes = np.abs(d_slopes)
+        curvature = d_slopes / dx_mid
+        abs_curvature = np.abs(curvature)
 
         tipping_points = []
-        if len(abs_d_slopes) > 0 and np.max(abs_d_slopes) > 0.05:
-            # Find significant peaks in curvature
-            threshold_cutoff = np.quantile(abs_d_slopes, 0.75)
-            candidate_indices = np.where(abs_d_slopes >= threshold_cutoff)[0]
+        if len(abs_curvature) > 0 and np.max(np.abs(d_slopes)) > 0.05:
+            threshold_cutoff = np.quantile(abs_curvature, 0.75)
+            candidate_indices = np.where(abs_curvature >= threshold_cutoff)[0]
 
             for idx in candidate_indices:
                 x_val = float(x[idx + 1])
                 slope_pre = float(slopes[idx])
                 slope_post = float(slopes[idx + 1])
-                effect_pre = float(y[idx])
-                effect_post = float(y[idx + 1])
-                float(effect_post - effect_pre)
+                # Enforce min_change_seconds across adjacent bins so noise is not flagged as a tipping point
+                local_effect_span = max(
+                    abs(float(y[idx + 1] - y[idx])),
+                    abs(float(y[idx + 2] - y[idx + 1])),
+                    abs(float(y[idx + 2] - y[idx])),
+                )
+                if local_effect_span < min_change_seconds:
+                    continue
 
                 # Domain-specific annotation
                 desc = f"Curvature acceleration at {x_val:.2f}"
@@ -281,12 +346,13 @@ class ALENonLinearDetector:
                         "slope_before": round(slope_pre, 3),
                         "slope_after": round(slope_post, 3),
                         "slope_change": round(slope_post - slope_pre, 3),
+                        "curvature": round(float(curvature[idx]), 4),
                         "description": desc,
                     }
                 )
 
-        # Sort by magnitude of curvature change and enforce minimum horizontal separation (12% of x-span)
-        tipping_points.sort(key=lambda t: abs(t["slope_change"]), reverse=True)
+        # Sort by normalized curvature magnitude and enforce minimum horizontal separation (12% of x-span)
+        tipping_points.sort(key=lambda t: abs(t["curvature"]), reverse=True)
         x_span = max(float(x.max() - x.min()), 1e-6)
         selected_points: List[Dict[str, Any]] = []
         for tp in tipping_points:
@@ -323,6 +389,7 @@ class ALENonLinearDetector:
         data: pd.DataFrame,
         features: Optional[List[str]] = None,
         output_dir: str = "reports/figures/xai",
+        sample_weight: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Execute full ALE diagnostic suite on key features and export charts.
@@ -342,7 +409,7 @@ class ALENonLinearDetector:
             if feat not in data.columns:
                 continue
 
-            ale_df = self.compute_ale(feat, data)
+            ale_df = self.compute_ale(feat, data, sample_weight=sample_weight)
             tipping = self.detect_tipping_points(ale_df, feature_name=feat)
             chart_path = os.path.join(output_dir, f"ale_{feat}.png")
             self.plot_ale(
@@ -425,18 +492,20 @@ def run_ale_pipeline(
     ]
     active_ale_targets = [c for c in ale_target_features if c in test_df.columns]
 
-    # Use combined out-of-sample (val + test) if test_df has sparse meteorological variance
+    # Strictly out-of-sample hold-out test split (never fall back to val/train data)
     ale_eval_df = test_df[valid_features]
-    if "precipitation_mm" in ale_eval_df.columns and (ale_eval_df["precipitation_mm"] > 0).sum() < 20:
-        ale_eval_df = pd.concat([val_df[valid_features], test_df[valid_features]], ignore_index=True)
-        if (ale_eval_df["precipitation_mm"] > 0).sum() < 20:
-            ale_eval_df = df[valid_features]
+    w_test = (
+        test_df["inverse_sampling_weight"].to_numpy(dtype=float)
+        if "inverse_sampling_weight" in test_df.columns
+        else None
+    )
 
     detector = ALENonLinearDetector(gbm)
     report = detector.run_suite(
         ale_eval_df,
         features=active_ale_targets,
         output_dir=out_dir_str,
+        sample_weight=w_test,
     )
     return report
 

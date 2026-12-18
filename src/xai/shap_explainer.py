@@ -64,6 +64,7 @@ class TreeSHAPExplainer:
         self.X_explained: Optional[pd.DataFrame] = None
         self._raw_X_explained: Optional[pd.DataFrame] = None
         self._raw_shap_values: Optional[np.ndarray] = None
+        self._sample_weights: Optional[np.ndarray] = None
 
     def fit_explainer(self) -> shap.TreeExplainer:
         """Initialize shap.TreeExplainer on the underlying tree ensemble."""
@@ -83,6 +84,7 @@ class TreeSHAPExplainer:
         max_samples: int = 2000,
         random_state: int = 42,
         coalesce_precipitation: bool = True,
+        sample_weight: Optional[Any] = None,
     ) -> shap.Explanation:
         """
         Compute TreeSHAP values for input dataset X.
@@ -90,15 +92,18 @@ class TreeSHAPExplainer:
         Parameters
         ----------
         X : pd.DataFrame
-            Feature matrix to explain (typically out-of-sample hold-out partition).
+            Feature matrix to explain (strictly out-of-sample hold-out partition).
         max_samples : int
             Maximum number of samples to explain (default 2000 for high efficiency).
         random_state : int
             Seed for deterministic sampling.
         coalesce_precipitation : bool
             If True (default), coalesces collinear lagged precipitation features
-            (`precip_lag_1h`, `precip_3h_cumulative`) into `precipitation_mm` via
-            exact Shapley additivity so XAI outputs show a single unified feature.
+            (`precip_lag_1h`, `precip_3h_cumulative`, `freezing_rain_flag`) into `precipitation_mm`
+            via exact Shapley additivity.
+        sample_weight : array-like, optional
+            Optional IPS observation weights aligned with rows of X for unbiased global
+            SHAP aggregation under stratified sampling.
 
         Returns
         -------
@@ -108,6 +113,12 @@ class TreeSHAPExplainer:
         if self.explainer is None:
             self.fit_explainer()
 
+        w_series = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=float).ravel()
+            if len(w_arr) == len(X):
+                w_series = pd.Series(w_arr, index=X.index)
+
         if len(X) > max_samples:
             logger.info(
                 f"Subsampling {max_samples} from {len(X)} records for TreeSHAP explanation."
@@ -116,21 +127,26 @@ class TreeSHAPExplainer:
         else:
             X_eval = X.copy()
 
+        if w_series is not None:
+            w_eval = w_series.loc[X_eval.index].to_numpy(dtype=float)
+            self._sample_weights = w_eval if (len(w_eval) > 0 and np.sum(w_eval) > 0) else None
+        else:
+            self._sample_weights = None
+
         if self.gbm_wrapper is not None:
             X_eval, _ = self.gbm_wrapper._prepare_data(
                 X_eval, list(X_eval.columns), is_training=False
             )
 
-        # Clean non-numeric or missing values
+        # Preserve pandas category dtypes and native NaN routing for LightGBM/TreeExplainer;
+        # only cast booleans to float and coerce raw object columns if not categorical.
         for c in X_eval.columns:
-            if X_eval[c].dtype == bool:
+            if X_eval[c].dtype == bool or str(X_eval[c].dtype) == "boolean":
                 X_eval[c] = X_eval[c].astype(float)
             elif str(X_eval[c].dtype) == "category":
-                X_eval[c] = X_eval[c].cat.codes.astype(float)
+                continue
             elif X_eval[c].dtype == object:
-                X_eval[c] = pd.to_numeric(X_eval[c], errors="coerce").fillna(0.0)
-            elif X_eval[c].isna().any():
-                X_eval[c] = X_eval[c].fillna(0.0)
+                X_eval[c] = pd.to_numeric(X_eval[c], errors="coerce")
 
         explanation = self.explainer(X_eval)
         raw_vals = np.asarray(explanation.values, dtype=float)
@@ -169,7 +185,7 @@ class TreeSHAPExplainer:
             explanation = shap.Explanation(
                 values=coalesced_vals,
                 base_values=explanation.base_values,
-                data=X_coalesced.to_numpy(dtype=float),
+                data=X_coalesced.to_numpy(),
                 feature_names=list(X_coalesced.columns),
             )
             self.X_explained = X_coalesced
@@ -190,11 +206,16 @@ class TreeSHAPExplainer:
         return explanation
 
     def get_mean_absolute_shap(self) -> pd.DataFrame:
-        """Calculate mean absolute SHAP value for each feature."""
+        """Calculate (IPS-weighted when available) mean absolute SHAP value for each feature."""
         if self.shap_values is None or self.X_explained is None:
             raise RuntimeError("Must call explain() before calculating feature importance.")
 
-        mean_abs = np.mean(np.abs(self.shap_values), axis=0)
+        abs_vals = np.abs(self.shap_values)
+        if self._sample_weights is not None and len(self._sample_weights) == len(abs_vals):
+            mean_abs = np.average(abs_vals, axis=0, weights=self._sample_weights)
+        else:
+            mean_abs = np.mean(abs_vals, axis=0)
+
         df = (
             pd.DataFrame(
                 {
@@ -215,14 +236,39 @@ class TreeSHAPExplainer:
         group_mapping: Optional[Dict[str, str]] = None,
     ) -> pd.DataFrame:
         """
-        Aggregate SHAP importance by policy domain:
-        Operational, Infrastructure, Temporal, Meteorology.
+        Aggregate SHAP importance by policy domain using exact Shapley coalition additivity:
+            Coalition_G = E_w[ |sum_{j in G} phi_j(x)| ]
+        Avoids triangle-inequality inflation caused by summing E[|phi_j|] across correlated
+        features within a group (e.g., segment_length, actual_path_length, tortuosity_ratio).
         """
-        mapping = group_mapping or DEFAULT_FEATURE_GROUPS
-        df = self.get_mean_absolute_shap()
-        df["group"] = df["feature"].map(mapping).fillna("Other")
+        if self.shap_values is None or self.X_explained is None:
+            raise RuntimeError("Must call explain() before calculating group attribution.")
 
-        grouped = df.groupby("group")["mean_abs_shap"].sum().reset_index()
+        mapping = group_mapping or DEFAULT_FEATURE_GROUPS
+        cols = list(self.X_explained.columns)
+        group_to_indices: Dict[str, List[int]] = {}
+        for idx, col in enumerate(cols):
+            grp = mapping.get(col, "Other")
+            group_to_indices.setdefault(grp, []).append(idx)
+
+        use_w = (
+            self._sample_weights is not None
+            and len(self._sample_weights) == len(self.shap_values)
+            and float(np.sum(self._sample_weights)) > 0.0
+        )
+
+        records = []
+        for grp, idxs in group_to_indices.items():
+            coalition_signed = np.sum(self.shap_values[:, idxs], axis=1)
+            coalition_abs = np.abs(coalition_signed)
+            mean_coal = (
+                float(np.average(coalition_abs, weights=self._sample_weights))
+                if use_w
+                else float(np.mean(coalition_abs))
+            )
+            records.append({"group": grp, "mean_abs_shap": mean_coal})
+
+        grouped = pd.DataFrame(records)
         total = grouped["mean_abs_shap"].sum()
         grouped["relative_impact_pct"] = (
             (grouped["mean_abs_shap"] / total * 100.0) if total > 0 else 0.0
@@ -527,51 +573,19 @@ def run_shap_pipeline(
     gbm = GradientBoostingBenchmark(target_col=target_col, model_type="lightgbm", objective=objective)
     gbm.train(train_df, val_df, valid_features, n_estimators=200)
 
-    logger.info("Computing TreeSHAP values...")
+    logger.info("Computing TreeSHAP values strictly on held-out test split (IPS-weighted)...")
     explainer = TreeSHAPExplainer(gbm)
-    if len(test_df) > 1000:
-        cand_extreme = test_df
-        if target_col == "delta_t_run" and "prev_stop_delay" in test_df.columns:
-            non_origin = test_df[test_df["prev_stop_delay"] >= -60.0]
-            if "trip_progress" in non_origin.columns:
-                non_origin = non_origin[non_origin["trip_progress"] >= 0.10]
-            if "segment_length_meters" in non_origin.columns:
-                real_geom = non_origin[non_origin["segment_length_meters"] != 500.0]
-                if not real_geom.empty:
-                    non_origin = real_geom
-            if not non_origin.empty:
-                cand_extreme = non_origin
-        try:
-            cand_with_pred = cand_extreme.copy()
-            cand_with_pred["_pred"] = gbm.predict(cand_with_pred)
-            surge_df = cand_with_pred[cand_with_pred[target_col] >= 120.0]
-            if len(surge_df) >= 10:
-                top_extreme = surge_df.sort_values(by="_pred", ascending=False).head(10).drop(columns=["_pred"])
-            else:
-                top_extreme = cand_with_pred.sort_values(by="_pred", ascending=False).head(10).drop(columns=["_pred"])
-        except Exception:
-            top_extreme = cand_extreme.sort_values(by=target_col, ascending=False).head(10)
-        rem_Pool = test_df.drop(index=top_extreme.index, errors="ignore")
-        rain_supp = pd.DataFrame()
-        if "precipitation_mm" in df.columns:
-            test_mod_rain = rem_Pool[rem_Pool["precipitation_mm"] > 0.5]
-            if len(test_mod_rain) < 20:
-                full_mod_rain = df.drop(index=top_extreme.index, errors="ignore")
-                full_mod_rain = full_mod_rain[full_mod_rain["precipitation_mm"] > 0.5]
-                if not full_mod_rain.empty:
-                    rain_supp = full_mod_rain.sample(
-                        n=min(40, len(full_mod_rain)), random_state=42
-                    )
-                    rem_Pool = rem_Pool.drop(index=rain_supp.index, errors="ignore")
-
-        n_rem = max(1, 1000 - len(top_extreme) - len(rain_supp))
-        rem_sample = rem_Pool.sample(
-            n=min(n_rem, max(1, len(rem_Pool))), random_state=42
-        )
-        eval_test_df = pd.concat([top_extreme, rain_supp, rem_sample])
-    else:
-        eval_test_df = test_df
-    explainer.explain(eval_test_df[valid_features], max_samples=1000)
+    w_test = (
+        test_df["inverse_sampling_weight"].to_numpy(dtype=float)
+        if "inverse_sampling_weight" in test_df.columns
+        else None
+    )
+    # Strictly clean out-of-sample global SHAP (no forced extreme-event injection, no train fallback)
+    explainer.explain(
+        test_df[valid_features],
+        max_samples=1000,
+        sample_weight=w_test,
+    )
 
     beeswarm_path = explainer.plot_summary(os.path.join(out_dir_str, "shap_beeswarm_summary.png"))
     mean_shap_df = explainer.get_mean_absolute_shap()
@@ -579,7 +593,7 @@ def run_shap_pipeline(
     precip_df = explainer.get_precipitation_intensity_attribution()
     if not precip_df.empty:
         precip_df.to_csv(os.path.join(tables_xai_dir, "shap_precipitation_intensity.csv"), index=False)
-    cases = explainer.diagnose_extreme_delays(eval_test_df, out_dir_str, top_k=2)
+    cases = explainer.diagnose_extreme_delays(test_df, out_dir_str, top_k=2)
 
     cohort_shap_results: Dict[str, Any] = {}
     if split_by_cohort:
@@ -652,7 +666,12 @@ def run_shap_pipeline(
                 c_gbm.train(c_train, c_val, c_features, n_estimators=200)
 
                 c_explainer = TreeSHAPExplainer(c_gbm)
-                c_explainer.explain(c_test[c_features], max_samples=1000)
+                c_w_test = (
+                    c_test["inverse_sampling_weight"].to_numpy(dtype=float)
+                    if "inverse_sampling_weight" in c_test.columns
+                    else None
+                )
+                c_explainer.explain(c_test[c_features], max_samples=1000, sample_weight=c_w_test)
 
                 c_title = f"TreeSHAP Feature Attribution: {cohort_labels.get(c_name, c_name)}"
                 c_beeswarm_path = c_explainer.plot_summary(

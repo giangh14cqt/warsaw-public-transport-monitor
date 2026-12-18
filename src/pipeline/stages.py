@@ -452,6 +452,7 @@ def run_stage_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                 [
                     "arrival_ts",
                     "trip_id",
+                    "vehicle_id",
                     "route_id",
                     "transit_cohort",
                     "is_terminal_stop",
@@ -496,6 +497,7 @@ def run_stage_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                     columns=needed_cols,
                     order_by="arrival_ts",
                     hash_trip_id=True,
+                    hash_vehicle_id=True,
                 )
             finally:
                 con.close()

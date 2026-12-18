@@ -71,6 +71,7 @@ class TWFEBaselineModel:
         self.time_effects: Dict[Any, float] = {}
         self.fitted_summary: Dict[str, Any] = {}
         self.ols_results = None
+        self._missing_indicator_sources: Dict[str, str] = {}
 
     def fit(
         self,
@@ -139,6 +140,18 @@ class TWFEBaselineModel:
         data = df[cols_to_keep].copy()
         if sample_weight is not None:
             data["_explicit_weight"] = np.asarray(sample_weight, dtype=float)
+
+        # Preserve missingness signal for headway_deviation via an explicit indicator column
+        # instead of silently conflating NaN with 0.0 ("perfectly on-schedule")
+        self._missing_indicator_sources = {}
+        if "headway_deviation" in candidate_features and data["headway_deviation"].isna().any():
+            ind_col = "headway_deviation_is_missing"
+            if ind_col not in data.columns:
+                data[ind_col] = data["headway_deviation"].isna().astype(float)
+            if ind_col not in candidate_features:
+                candidate_features.append(ind_col)
+            self._missing_indicator_sources[ind_col] = "headway_deviation"
+
         for col in candidate_features:
             if col in data.columns and data[col].isna().any():
                 data[col] = data[col].fillna(0.0)
@@ -176,6 +189,23 @@ class TWFEBaselineModel:
         has_entity = self.entity_col in data.columns and data[self.entity_col].nunique() > 1
         has_time = self.time_col in data.columns and data[self.time_col].nunique() > 1
 
+        ent_codes = None
+        time_codes = None
+        n_ent = 0
+        n_time = 0
+        ent_categories = None
+        time_categories = None
+        if has_entity:
+            ent_cat = pd.Categorical(data[self.entity_col])
+            ent_codes = ent_cat.codes.astype(np.intp)
+            ent_categories = list(ent_cat.categories)
+            n_ent = len(ent_categories)
+        if has_time:
+            time_cat = pd.Categorical(data[self.time_col])
+            time_codes = time_cat.codes.astype(np.intp)
+            time_categories = list(time_cat.categories)
+            n_time = len(time_categories)
+
         y_resid = y.copy()
         X_resid = np.zeros((len(data), len(self.feature_cols)), dtype=float)
 
@@ -194,18 +224,6 @@ class TWFEBaselineModel:
                     # via C-speed np.bincount for low-cardinality 2-way FE on >2M rows.
                     y_resid = y.copy()
                     X_resid = X_raw  # demean in-place to avoid allocating a second 3GB matrix
-                    ent_codes = (
-                        pd.Categorical(data[self.entity_col]).codes.astype(np.intp)
-                        if has_entity
-                        else None
-                    )
-                    time_codes = (
-                        pd.Categorical(data[self.time_col]).codes.astype(np.intp)
-                        if has_time
-                        else None
-                    )
-                    n_ent = int(ent_codes.max()) + 1 if has_entity else 0
-                    n_time = int(time_codes.max()) + 1 if has_time else 0
                     if has_entity:
                         ent_denom = (
                             np.bincount(ent_codes, weights=weights, minlength=n_ent)
@@ -222,7 +240,7 @@ class TWFEBaselineModel:
                         time_denom = np.where(time_denom > 0, time_denom, 1.0)
 
                     def _demean_vec_inplace(v: np.ndarray) -> None:
-                        n_iter_ap = 12 if (has_entity and has_time) else 1
+                        n_iter_ap = 25 if (has_entity and has_time) else 1
                         for _ in range(n_iter_ap):
                             max_delta = 0.0
                             if has_entity:
@@ -321,15 +339,22 @@ class TWFEBaselineModel:
                     for start in range(0, n_rows, chunk_sz):
                         Xc = X_resid[start : start + chunk_sz, :][:, active_indices]
                         gram += Xc.T @ Xc
-                    _, R, P = la.qr(gram, mode="economic", pivoting=True)
+                    # Column-scale Gram matrix (correlation form) so differing feature units
+                    # do not square the condition number and cause false rank deficiency
+                    col_norms = np.sqrt(np.maximum(np.diag(gram), 1e-30))
+                    gram_scaled = gram / np.outer(col_norms, col_norms)
+                    _, R, P = la.qr(gram_scaled, mode="economic", pivoting=True)
                     diag_R = np.abs(np.diag(R))
                     tol = p * np.spacing(np.max(diag_R)) if len(diag_R) > 0 else 1e-10
                     rank = int(np.sum(diag_R > max(tol, 1e-7)))
                 else:
                     X_cand = X_resid[:, active_indices]
-                    _, R, P = la.qr(X_cand, mode="economic", pivoting=True)
+                    col_norms = np.linalg.norm(X_cand, axis=0)
+                    col_norms = np.where(col_norms > 1e-15, col_norms, 1.0)
+                    X_scaled = X_cand / col_norms
+                    _, R, P = la.qr(X_scaled, mode="economic", pivoting=True)
                     diag_R = np.abs(np.diag(R))
-                    tol = max(X_cand.shape) * np.spacing(np.max(diag_R)) if len(diag_R) > 0 else 1e-10
+                    tol = max(X_scaled.shape) * np.spacing(np.max(diag_R)) if len(diag_R) > 0 else 1e-10
                     rank = int(np.sum(diag_R > max(tol, 1e-7)))
                 if rank < len(active_indices):
                     keep_cand_indices = sorted(P[:rank])
@@ -349,15 +374,18 @@ class TWFEBaselineModel:
             except Exception as e:
                 logger.debug(f"QR collinearity check skipped: {e}")
 
-            # Fit OLS/WLS: use memory-bounded float64 chunked normal equations for >2M rows
-            # to avoid statsmodels' full-matrix SVD (~10+ GB on 20M rows)
+            # Fit OLS/WLS: use memory-bounded float64 chunked normal equations + chunked CRVE
+            # for >2M rows to avoid statsmodels' full-matrix SVD (~10+ GB on 20M rows)
             if len(y_resid) > 2_000_000:
+                from scipy import stats as scipy_stats
+
+                n_obs = len(y_resid)
                 p = len(active_indices)
                 xtx = np.zeros((p, p), dtype=np.float64)
                 xty = np.zeros(p, dtype=np.float64)
                 chunk_sz = 500_000
-                for start in range(0, len(y_resid), chunk_sz):
-                    end = min(start + chunk_sz, len(y_resid))
+                for start in range(0, n_obs, chunk_sz):
+                    end = min(start + chunk_sz, n_obs)
                     Xc = X_resid[start:end, :][:, active_indices]
                     yc = y_resid[start:end]
                     if weights is not None:
@@ -369,18 +397,66 @@ class TWFEBaselineModel:
                         xtx += Xc.T @ Xc
                         xty += Xc.T @ yc
                 beta = np.linalg.lstsq(xtx, xty, rcond=None)[0]
-                bse = np.zeros(len(beta))
-                pvals = np.ones(len(beta))
-                tvalues = np.zeros(len(beta))
-                conf_int = np.column_stack([beta, beta])
+                b_inv = np.linalg.pinv(xtx)
 
-                # Compute within R^2 in chunks and immediately free X_resid
+                # Accumulate weighted within-SSE and chunked cluster-robust (or HC1) meat matrix
+                use_cluster = self.cov_type == "cluster" and has_entity and n_ent > 1
+                cluster_scores = np.zeros((n_ent, p), dtype=np.float64) if use_cluster else None
+                meat_hc = np.zeros((p, p), dtype=np.float64) if not use_cluster else None
                 ss_res_within = 0.0
-                for start in range(0, len(y_resid), chunk_sz):
-                    end = min(start + chunk_sz, len(y_resid))
+
+                for start in range(0, n_obs, chunk_sz):
+                    end = min(start + chunk_sz, n_obs)
                     Xc = X_resid[start:end, :][:, active_indices]
-                    ss_res_within += float(np.sum((y_resid[start:end] - Xc @ beta) ** 2))
-                ss_tot_within = float(np.sum(y_resid**2))
+                    ec = y_resid[start:end] - Xc @ beta
+                    if weights is not None:
+                        wc = weights[start:end]
+                        ss_res_within += float(np.sum(wc * (ec**2)))
+                        wec = wc * ec
+                    else:
+                        ss_res_within += float(np.sum(ec**2))
+                        wec = ec
+
+                    if use_cluster and cluster_scores is not None and ent_codes is not None:
+                        ent_c = ent_codes[start:end]
+                        for j in range(p):
+                            cluster_scores[:, j] += np.bincount(
+                                ent_c, weights=Xc[:, j] * wec, minlength=n_ent
+                            )
+                    elif meat_hc is not None:
+                        meat_hc += (Xc * (wec**2)[:, None]).T @ Xc
+
+                n_fe_dof = (n_ent if has_entity else 0) + (
+                    max(0, n_time - (1 if has_entity else 0)) if has_time else 0
+                )
+                df_resid = max(1, n_obs - p - n_fe_dof)
+
+                if use_cluster and cluster_scores is not None:
+                    meat = cluster_scores.T @ cluster_scores
+                    crve_scale = (n_ent / (n_ent - 1.0)) * ((n_obs - 1.0) / df_resid)
+                    vcov = crve_scale * (b_inv @ meat @ b_inv)
+                    dof_t = max(1, n_ent - 1)
+                elif self.cov_type in ("HC1", "HC3") and meat_hc is not None:
+                    vcov = (n_obs / df_resid) * (b_inv @ meat_hc @ b_inv)
+                    dof_t = df_resid
+                else:
+                    sigma2 = ss_res_within / df_resid
+                    vcov = sigma2 * b_inv
+                    dof_t = df_resid
+
+                bse = np.sqrt(np.maximum(np.diag(vcov), 0.0))
+                tvalues = np.where(bse > 1e-15, beta / bse, 0.0)
+                pvals = np.where(
+                    bse > 1e-15, 2.0 * scipy_stats.t.sf(np.abs(tvalues), df=dof_t), 1.0
+                )
+                t_crit = float(scipy_stats.t.ppf(0.975, df=dof_t))
+                conf_int = np.column_stack([beta - t_crit * bse, beta + t_crit * bse])
+
+                ss_tot_within = (
+                    float(np.sum(weights * (y_resid**2)))
+                    if weights is not None
+                    else float(np.sum(y_resid**2))
+                )
                 within_r2_precomputed = (
                     float(1.0 - (ss_res_within / ss_tot_within)) if ss_tot_within > 1e-9 else 0.0
                 )
@@ -433,8 +509,11 @@ class TWFEBaselineModel:
                     tvalues = np.zeros(len(beta))
                     conf_int = np.column_stack([beta - 1.96 * bse, beta + 1.96 * bse])
 
-            # Store active coefficients and compute elasticities & standardized coefficients
-            std_y = float(np.std(y))
+            # Store active coefficients and compute weighted/unweighted elasticities & std coefficients
+            if weights is not None:
+                std_y = float(np.sqrt(np.average((y - mean_y) ** 2, weights=weights)))
+            else:
+                std_y = float(np.std(y))
             for local_idx, col in enumerate(self.active_features):
                 b = float(beta[local_idx])
                 se = float(bse[local_idx])
@@ -443,8 +522,13 @@ class TWFEBaselineModel:
                 c_low = float(conf_int[local_idx, 0])
                 c_high = float(conf_int[local_idx, 1])
 
-                mean_x = float(data[col].mean())
-                std_x = float(np.std(data[col]))
+                x_arr = data[col].to_numpy(dtype=float)
+                if weights is not None:
+                    mean_x = float(np.average(x_arr, weights=weights))
+                    std_x = float(np.sqrt(np.average((x_arr - mean_x) ** 2, weights=weights)))
+                else:
+                    mean_x = float(np.mean(x_arr))
+                    std_x = float(np.std(x_arr))
                 elasticity = float(b * (mean_x / mean_y)) if abs(mean_y) > 1e-6 else 0.0
                 std_coef = float(b * (std_x / std_y)) if std_y > 1e-6 else 0.0
 
@@ -474,61 +558,81 @@ class TWFEBaselineModel:
             base_grand = float(np.mean(r))
         self.grand_mean = base_grand
 
-        data["_pe_residual"] = r - base_grand
+        pe_resid = r - base_grand
         self.entity_effects = {}
         self.time_effects = {}
 
         if has_entity or has_time:
-            ent_eff = {k: 0.0 for k in data[self.entity_col].unique()} if has_entity else {}
-            time_eff = {k: 0.0 for k in data[self.time_col].unique()} if has_time else {}
-            n_iter = 3 if (has_entity and has_time) else 1
-            for _ in range(n_iter):
-                if has_entity:
-                    rem_ent = data["_pe_residual"].to_numpy(dtype=float) - (
-                        data[self.time_col].map(time_eff).astype(float).fillna(0.0).to_numpy(dtype=float)
-                        if has_time
-                        else 0.0
-                    )
-                    if weights is not None:
-                        data["_w_res"] = rem_ent * weights
-                        data["_w"] = weights
-                        ent_sums = data.groupby(self.entity_col, observed=True)[["_w_res", "_w"]].sum()
-                        ent_eff = (ent_sums["_w_res"] / ent_sums["_w"].replace(0, np.nan)).fillna(0.0).to_dict()
-                    else:
-                        data["_rem_ent"] = rem_ent
-                        ent_eff = data.groupby(self.entity_col, observed=True)["_rem_ent"].mean().fillna(0.0).to_dict()
-                if has_time:
-                    rem_time = data["_pe_residual"].to_numpy(dtype=float) - (
-                        data[self.entity_col].map(ent_eff).astype(float).fillna(0.0).to_numpy(dtype=float)
-                        if has_entity
-                        else 0.0
-                    )
-                    if weights is not None:
-                        data["_w_res"] = rem_time * weights
-                        data["_w"] = weights
-                        time_sums = data.groupby(self.time_col, observed=True)[["_w_res", "_w"]].sum()
-                        time_eff = (time_sums["_w_res"] / time_sums["_w"].replace(0, np.nan)).fillna(0.0).to_dict()
-                    else:
-                        data["_rem_time"] = rem_time
-                        time_eff = data.groupby(self.time_col, observed=True)["_rem_time"].mean().fillna(0.0).to_dict()
-            for tmp_col in ["_w_res", "_w", "_rem_ent", "_rem_time"]:
-                if tmp_col in data.columns:
-                    data.drop(columns=[tmp_col], inplace=True)
-            self.entity_effects = ent_eff
-            self.time_effects = time_eff
+            ent_vals_vec = np.zeros(n_ent, dtype=np.float64) if has_entity else None
+            time_vals_vec = np.zeros(n_time, dtype=np.float64) if has_time else None
 
-        # Compute within and overall R-squared
+            if has_entity and ent_codes is not None:
+                ent_den = (
+                    np.bincount(ent_codes, weights=weights, minlength=n_ent)
+                    if weights is not None
+                    else np.bincount(ent_codes, minlength=n_ent).astype(np.float64)
+                )
+                ent_den = np.where(ent_den > 0, ent_den, 1.0)
+            if has_time and time_codes is not None:
+                time_den = (
+                    np.bincount(time_codes, weights=weights, minlength=n_time)
+                    if weights is not None
+                    else np.bincount(time_codes, minlength=n_time).astype(np.float64)
+                )
+                time_den = np.where(time_den > 0, time_den, 1.0)
+
+            max_iter = 25 if (has_entity and has_time) else 1
+            for _ in range(max_iter):
+                max_delta = 0.0
+                if has_entity and ent_codes is not None and ent_vals_vec is not None:
+                    rem_ent = (
+                        pe_resid - time_vals_vec[time_codes]
+                        if (has_time and time_codes is not None and time_vals_vec is not None)
+                        else pe_resid
+                    )
+                    wv = rem_ent * weights if weights is not None else rem_ent
+                    new_ent = np.bincount(ent_codes, weights=wv, minlength=n_ent) / ent_den
+                    max_delta = max(max_delta, float(np.max(np.abs(new_ent - ent_vals_vec))))
+                    ent_vals_vec = new_ent
+                if has_time and time_codes is not None and time_vals_vec is not None:
+                    rem_time = (
+                        pe_resid - ent_vals_vec[ent_codes]
+                        if (has_entity and ent_codes is not None and ent_vals_vec is not None)
+                        else pe_resid
+                    )
+                    wv = rem_time * weights if weights is not None else rem_time
+                    new_time = np.bincount(time_codes, weights=wv, minlength=n_time) / time_den
+                    max_delta = max(max_delta, float(np.max(np.abs(new_time - time_vals_vec))))
+                    time_vals_vec = new_time
+                if max_delta < 1e-5:
+                    break
+
+            if has_entity and ent_categories is not None and ent_vals_vec is not None:
+                self.entity_effects = dict(zip(ent_categories, ent_vals_vec.tolist(), strict=False))
+            if has_time and time_categories is not None and time_vals_vec is not None:
+                self.time_effects = dict(zip(time_categories, time_vals_vec.tolist(), strict=False))
+
+        # Compute within and overall R-squared (weighted when WLS weights are active)
         y_fitted = self.predict(data)
-        ss_res = float(np.sum((y - y_fitted) ** 2))
-        ss_tot = float(np.sum((y - mean_y) ** 2))
+        if weights is not None:
+            ss_res = float(np.sum(weights * ((y - y_fitted) ** 2)))
+            ss_tot = float(np.sum(weights * ((y - mean_y) ** 2)))
+        else:
+            ss_res = float(np.sum((y - y_fitted) ** 2))
+            ss_tot = float(np.sum((y - mean_y) ** 2))
         overall_r2 = float(1.0 - (ss_res / ss_tot)) if ss_tot > 1e-9 else 0.0
 
         if self.active_features:
             if within_r2_precomputed is not None:
                 within_r2 = within_r2_precomputed
             else:
-                ss_res_within = float(np.sum((y_resid - X_active @ beta) ** 2))
-                ss_tot_within = float(np.sum(y_resid**2))
+                resid_w = y_resid - X_active @ beta
+                if weights is not None:
+                    ss_res_within = float(np.sum(weights * (resid_w**2)))
+                    ss_tot_within = float(np.sum(weights * (y_resid**2)))
+                else:
+                    ss_res_within = float(np.sum(resid_w**2))
+                    ss_tot_within = float(np.sum(y_resid**2))
                 within_r2 = (
                     float(1.0 - (ss_res_within / ss_tot_within)) if ss_tot_within > 1e-9 else 0.0
                 )
@@ -589,6 +693,10 @@ class TWFEBaselineModel:
                 if val.dtype == bool:
                     val = val.astype(float)
                 preds += b * val.to_numpy(dtype=float)
+            elif col in self._missing_indicator_sources:
+                src_col = self._missing_indicator_sources[col]
+                if src_col in df.columns:
+                    preds += b * df[src_col].isna().to_numpy(dtype=float)
 
         return preds
 

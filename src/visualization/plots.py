@@ -311,16 +311,29 @@ def plot_interaction_buffering(
         label="Dedicated Right-of-Way (ROW = 1)",
     )
 
-    # Fill buffering gap
-    plt.fill_between(
-        x_grid,
-        preds_dedicated,
-        preds_mixed,
-        where=(preds_mixed >= preds_dedicated),
-        color=COLORS["success"],
-        alpha=0.15,
-        label="Infrastructure Delay Buffering Zone",
-    )
+    # Fill positive buffering gap (ROW < Mixed) and, if present, negative gap (ROW > Mixed)
+    if np.any(preds_mixed >= preds_dedicated):
+        plt.fill_between(
+            x_grid,
+            preds_dedicated,
+            preds_mixed,
+            where=(preds_mixed >= preds_dedicated),
+            interpolate=True,
+            color=COLORS["success"],
+            alpha=0.15,
+            label="Lower Predicted Delay on Dedicated ROW",
+        )
+    if np.any(preds_dedicated > preds_mixed):
+        plt.fill_between(
+            x_grid,
+            preds_mixed,
+            preds_dedicated,
+            where=(preds_dedicated > preds_mixed),
+            interpolate=True,
+            color=COLORS["danger"],
+            alpha=0.12,
+            label="Higher Predicted Delay on ROW (Mixed > ROW Reversal)",
+        )
 
     clean_shock = shock_feature.replace("_", " ").title()
     plt.xlabel(f"{clean_shock}", fontsize=11)
@@ -418,28 +431,45 @@ def plot_counterfactual_policy_summary(
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5), dpi=300)
 
-    # Panel 1: Mean Delay Reduction (Seconds)
+    # Panel 1: Mean Signed Single-Link Delay Shift (Seconds; supports negative / worsening shifts)
     bar_colors = ["#0275d8", "#5bc0de", "#f0ad4e", "#9b59b6", "#5cb85c"]
     bars1 = ax1.bar(
         policy_names, savings_vals, color=bar_colors, edgecolor="black", alpha=0.85, width=0.55
     )
-    ax1.set_ylabel("Mean Delay Reduction (seconds)", fontsize=11, fontweight="bold")
-    ax1.set_title("Average Delay Attenuation by Intervention", fontsize=12, fontweight="bold")
+    ax1.axhline(0.0, color="black", linewidth=0.9, alpha=0.8)
+    ax1.set_ylabel("Mean ML Single-Link Delay Reduction (seconds)", fontsize=11, fontweight="bold")
+    ax1.set_title("Average Signed Delay Shift by Perturbation", fontsize=12, fontweight="bold")
     ax1.grid(axis="y", linestyle=":", alpha=0.6)
-    ax1.set_ylim(0, max(max(savings_vals) * 1.25, 1.0) if savings_vals else 5.0)
+    max_val = max(savings_vals) if savings_vals else 0.0
+    min_val = min(savings_vals) if savings_vals else 0.0
+    y_span = max(max_val - min_val, 1.0)
+    y_upper = max(max_val + 0.22 * y_span, 1.0)
+    y_lower = min(0.0, min_val - 0.22 * y_span)
+    ax1.set_ylim(y_lower, y_upper)
 
     for bar in bars1:
         h = bar.get_height()
-        offset = max(h * 0.04, 0.1)
-        ax1.text(
-            bar.get_x() + bar.get_width() / 2,
-            h + offset,
-            f"+{h:.1f}s",
-            ha="center",
-            va="bottom",
-            fontweight="bold",
-            fontsize=10,
-        )
+        offset = max(0.03 * y_span, 0.08)
+        if h >= 0.0:
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + offset,
+                f"{h:+.1f}s",
+                ha="center",
+                va="bottom",
+                fontweight="bold",
+                fontsize=10,
+            )
+        else:
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2,
+                h - offset,
+                f"{h:+.1f}s",
+                ha="center",
+                va="top",
+                fontweight="bold",
+                fontsize=10,
+            )
 
     # Panel 2: On-Time Recovery Rate (%)
     bars2 = ax2.bar(
@@ -467,7 +497,7 @@ def plot_counterfactual_policy_summary(
         )
 
     plt.suptitle(
-        f"Empirical Policy Efficacy: Transit Delay Counterfactual Remedies (N = {summary_dict.get('total_incidents_analyzed', 0)})",
+        f"Rule-Based Policy Sensitivity: Single-Link ML Delay Shifts (N = {summary_dict.get('total_incidents_analyzed', 0)})",
         fontsize=14,
         fontweight="bold",
         y=1.02,

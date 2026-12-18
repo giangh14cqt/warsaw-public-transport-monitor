@@ -112,6 +112,37 @@ class TestXAIInteractions(unittest.TestCase):
         self.assertIn("prev_stop_delay", res)
         self.assertTrue(os.path.exists(res["prev_stop_delay"]["chart_path"]))
 
+    def test_honest_signed_buffering_and_no_tram_confounding(self):
+        """Verify negative slope buffering is not hidden by level fallback and is_tram is held constant."""
+        rng = np.random.default_rng(99)
+        n = 500
+        shock = rng.uniform(0, 10, n)
+        is_tram = rng.choice([0.0, 1.0], n, p=[0.6, 0.4])
+        # Trams always have ROW=1; buses have 50/50 ROW
+        row = np.where(is_tram == 1.0, 1.0, rng.choice([0.0, 1.0], n))
+        # Pure tram mode effect = -20s, bus ROW has NO buffering (actually slightly steeper +1*shock*row)
+        y = 3.0 * shock + 1.5 * shock * row * (1.0 - is_tram) - 20.0 * is_tram + rng.normal(0, 0.3, n)
+        df_conf = pd.DataFrame(
+            {
+                "signalized_intersection_count": shock,
+                "is_dedicated_right_of_way": row,
+                "is_tram": is_tram,
+                "delta_t_run": y,
+            }
+        )
+        feats = ["signalized_intersection_count", "is_dedicated_right_of_way", "is_tram"]
+        m = lgb.LGBMRegressor(n_estimators=40, learning_rate=0.1, random_state=42, verbosity=-1)
+        m.fit(df_conf[feats], df_conf["delta_t_run"])
+
+        q = InteractionQuantifier(m, feats)
+        res = q.compute_buffering_effect(
+            df_conf, shock_feature="signalized_intersection_count", infra_feature="is_dedicated_right_of_way"
+        )
+        # Must control for is_tram=0 symmetrically AND report honest negative slope buffering (no fallback!)
+        self.assertTrue(res["bus_only_controlled"])
+        self.assertLess(res["buffering_effect_seconds_saved"], 0.0)
+        self.assertIn("level_diff_at_shock_s", res)
+
 
 if __name__ == "__main__":
     unittest.main()

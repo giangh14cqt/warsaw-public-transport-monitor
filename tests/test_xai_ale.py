@@ -104,6 +104,20 @@ class TestXAIAle(unittest.TestCase):
         self.assertIn("signalized_intersection_count", res)
         self.assertTrue(os.path.exists(res["precipitation_mm"]["chart_path"]))
 
+    def test_binary_feature_exact_two_level_grid(self):
+        """Verify binary features with >50% zeros yield exact 2-level [0, 1] grid without empty bins."""
+        df_bin = self.df.copy()
+        df_bin["is_dedicated_right_of_way"] = (np.arange(len(df_bin)) % 4 == 0).astype(float)
+        feats = self.features + ["is_dedicated_right_of_way"]
+        m = lgb.LGBMRegressor(n_estimators=20, learning_rate=0.1, random_state=42, verbosity=-1)
+        m.fit(df_bin[feats], df_bin["delta_t_run"] - 4.0 * df_bin["is_dedicated_right_of_way"])
+
+        det = ALENonLinearDetector(m, feats)
+        ale_bin = det.compute_ale("is_dedicated_right_of_way", df_bin)
+        self.assertEqual(len(ale_bin), 2)
+        self.assertEqual(list(ale_bin["grid_val"]), [0.0, 1.0])
+        self.assertEqual(int(ale_bin["bin_count"].sum()), len(df_bin))
+
 
 if __name__ == "__main__":
     unittest.main()

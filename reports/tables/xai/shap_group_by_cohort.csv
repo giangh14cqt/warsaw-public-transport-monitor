@@ -1,52 +1,52 @@
 cohort,group,mean_abs_shap,relative_impact_pct
-pooled,Infrastructure Geometry,6.190326557987931,25.924449350117744
-pooled,Infrastructure Bottlenecks,3.9377824067086817,16.491026700808668
-pooled,Operational Delay Propagation,2.8095206042203302,11.765982605269231
-pooled,Operational Dispatch Regularity,2.522803316461788,10.565240167100438
-pooled,Operational Fleet Type,1.9268245063733582,8.069342360878265
-pooled,Meteorological Conditions,1.9094295308303635,7.996493996872492
-pooled,Operational Schedule Profile,1.5620032688876,6.541508634426049
-pooled,Temporal Congestion Peaks,1.523811870268329,6.381566994862972
-pooled,Temporal Day-to-Day,0.8153220862745448,3.4144848307529263
-pooled,Infrastructure Right-of-Way,0.4557482963448222,1.9086268736094085
-pooled,Infrastructure Corridor,0.22476138015534616,0.9412774853018008
-urban_tram,Infrastructure Geometry,8.423947108104816,28.84803527200392
-urban_tram,Infrastructure Bottlenecks,6.59440269329735,22.582710818662534
-urban_tram,Operational Delay Propagation,4.428278069591478,15.164758314176593
-urban_tram,Operational Dispatch Regularity,3.2511933515487734,11.133799782686937
-urban_tram,Meteorological Conditions,2.329491638848211,7.977407277246078
-urban_tram,Operational Schedule Profile,1.922557166217633,6.583849142420338
-urban_tram,Temporal Congestion Peaks,0.8589352511508257,2.9414470560631463
-urban_tram,Temporal Day-to-Day,0.7321668838419375,2.507325345115712
-urban_tram,Infrastructure Corridor,0.6601399016232685,2.2606669916247406
-urban_tram,Infrastructure Right-of-Way,0.0,0.0
-urban_bus,Infrastructure Geometry,7.0499210960748515,32.12777074181548
-urban_bus,Infrastructure Bottlenecks,3.5766363949909765,16.299381590111835
-urban_bus,Operational Dispatch Regularity,2.3407345683616803,10.667152519144738
-urban_bus,Meteorological Conditions,2.3022499247221586,10.49177100904253
-urban_bus,Operational Delay Propagation,2.0753749007337334,9.457860322892827
-urban_bus,Operational Schedule Profile,1.8384841966947958,8.378306363846724
-urban_bus,Temporal Congestion Peaks,1.8158547398698548,8.27517981945344
-urban_bus,Temporal Day-to-Day,0.816997059823247,3.723203973070382
-urban_bus,Infrastructure Corridor,0.1271342050263426,0.5793736606220214
-urban_bus,Infrastructure Right-of-Way,0.0,0.0
-suburban_bus,Infrastructure Geometry,6.807928527525029,28.812571751493266
-suburban_bus,Infrastructure Bottlenecks,4.868119519970497,20.602895931838823
-suburban_bus,Operational Delay Propagation,3.499277065880775,14.809669509808757
-suburban_bus,Operational Schedule Profile,2.603294027985803,11.017682642864541
-suburban_bus,Temporal Congestion Peaks,1.8336446044717625,7.760365949712435
-suburban_bus,Meteorological Conditions,1.6353168704354726,6.921001663773158
-suburban_bus,Operational Dispatch Regularity,1.1929131963237967,5.048657153702206
-suburban_bus,Temporal Day-to-Day,0.5753903749022713,2.4351719315151623
-suburban_bus,Infrastructure Corridor,0.3781557086107258,1.6004337359787684
-suburban_bus,Infrastructure Right-of-Way,0.23428660748754834,0.9915497293128872
-night_bus,Infrastructure Geometry,9.262811478254342,37.74544924523443
-night_bus,Infrastructure Bottlenecks,3.9894418857109586,16.256757094477116
-night_bus,Operational Delay Propagation,3.412954571796652,13.907602877211882
-night_bus,Meteorological Conditions,2.6725899287000603,10.890657522707588
-night_bus,Operational Schedule Profile,2.353860842390164,9.591853959822446
-night_bus,Operational Dispatch Regularity,1.1371577823168373,4.633855655707748
-night_bus,Temporal Congestion Peaks,0.6185941685872267,2.520737342935485
-night_bus,Temporal Day-to-Day,0.5035797183811803,2.052059760226113
-night_bus,Infrastructure Right-of-Way,0.30896406497502293,1.2590116359913055
-night_bus,Infrastructure Corridor,0.28025282486365893,1.1420149056858901
+pooled,Infrastructure Geometry,3.3369025229962412,22.171430861374528
+pooled,Infrastructure Bottlenecks,2.594585481197413,17.23924274498785
+pooled,Operational Delay Propagation,1.8662408981842962,12.39989204347796
+pooled,Temporal Congestion Peaks,1.5406390282885647,10.236490716355764
+pooled,Infrastructure Right-of-Way,1.4986699720037544,9.95763509401643
+pooled,Meteorological Conditions,1.083591993531739,7.199726333316992
+pooled,Operational Dispatch Regularity,0.8954487313976333,5.9496432698494255
+pooled,Operational Schedule Profile,0.7987082806152634,5.306869259749301
+pooled,Operational Fleet Type,0.7410873462920905,4.92401763231641
+pooled,Temporal Day-to-Day,0.5469239800099033,3.6339351016850228
+pooled,Infrastructure Corridor,0.14766262143783573,0.9811169428703095
+urban_tram,Infrastructure Geometry,7.021399959434144,33.40276535945901
+urban_tram,Infrastructure Bottlenecks,4.960953851570234,23.600646369738996
+urban_tram,Operational Delay Propagation,2.9624842026393177,14.093366746457207
+urban_tram,Operational Schedule Profile,1.7129861864459623,8.149154866611562
+urban_tram,Meteorological Conditions,1.3813793813209916,6.571608456040484
+urban_tram,Operational Dispatch Regularity,1.184990755526448,5.637332781021054
+urban_tram,Temporal Congestion Peaks,0.6767395219234308,3.2194393697667327
+urban_tram,Temporal Day-to-Day,0.4900454101969516,2.3312832123022638
+urban_tram,Infrastructure Corridor,0.4193115280430577,1.9947823318225033
+urban_tram,Infrastructure Right-of-Way,0.21012438072790773,0.9996205067801853
+urban_bus,Infrastructure Geometry,4.329371641269448,27.73907912168136
+urban_bus,Infrastructure Bottlenecks,2.3323682092404523,14.943911416679544
+urban_bus,Temporal Congestion Peaks,2.133211653638642,13.66787879319696
+urban_bus,Operational Delay Propagation,1.8140034995889853,11.622653533008172
+urban_bus,Meteorological Conditions,1.3530436749684387,8.669199289168656
+urban_bus,Operational Dispatch Regularity,1.2184834587682505,7.807047274260294
+urban_bus,Operational Schedule Profile,1.0333043497460508,6.620570717735551
+urban_bus,Infrastructure Right-of-Way,0.6585212875541829,4.2192668156852475
+urban_bus,Temporal Day-to-Day,0.5409987136452864,3.4662781036127854
+urban_bus,Infrastructure Corridor,0.19417500827326106,1.2441149349714364
+suburban_bus,Infrastructure Geometry,5.287119303711831,28.48284099274795
+suburban_bus,Infrastructure Bottlenecks,3.861626850035027,20.80340866635165
+suburban_bus,Temporal Congestion Peaks,2.2379633540266415,12.056386606518684
+suburban_bus,Operational Delay Propagation,2.0066114273147613,10.810044361645536
+suburban_bus,Operational Schedule Profile,1.8744609025841592,10.098121258195345
+suburban_bus,Meteorological Conditions,1.0763930911144934,5.79875949430204
+suburban_bus,Temporal Day-to-Day,0.792904277583744,4.271544703943452
+suburban_bus,Infrastructure Corridor,0.5032079610123181,2.7108887688114782
+suburban_bus,Infrastructure Right-of-Way,0.47232431842554706,2.544511989596699
+suburban_bus,Operational Dispatch Regularity,0.4498602320162222,2.4234931578871617
+night_bus,Infrastructure Geometry,5.14667819377248,36.32748272811121
+night_bus,Operational Delay Propagation,2.5250812392267203,17.823116513497993
+night_bus,Infrastructure Bottlenecks,2.050361764250138,14.472340949411464
+night_bus,Operational Schedule Profile,1.6542463795784292,11.67638708301032
+night_bus,Operational Dispatch Regularity,0.7132654901046698,5.034536607260162
+night_bus,Meteorological Conditions,0.5687087148880803,4.014192308044734
+night_bus,Infrastructure Corridor,0.4582526272042167,3.2345454238844695
+night_bus,Temporal Day-to-Day,0.4055821525184696,2.862774412099993
+night_bus,Temporal Congestion Peaks,0.3572775482410276,2.5218196036761205
+night_bus,Infrastructure Right-of-Way,0.2879965564020045,2.032804371003544

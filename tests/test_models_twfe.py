@@ -167,6 +167,29 @@ class TestModelsTWFE(unittest.TestCase):
         elas_df = twfe.get_elasticity_table()
         self.assertIn("std_coefficient", elas_df.columns)
 
+    def test_headway_missing_indicator_and_unbalanced_fe_convergence(self):
+        """Verify headway_deviation NaNs spawn an explicit indicator and FE recovery converges."""
+        df_na = self.df.copy()
+        rng = np.random.default_rng(7)
+        hw = rng.normal(0.0, 30.0, len(df_na))
+        missing_mask = rng.random(len(df_na)) < 0.25
+        hw[missing_mask] = np.nan
+        df_na["headway_deviation"] = hw
+        # Add genuine effect for missing headway
+        df_na["delta_t_run"] = df_na["delta_t_run"] + np.where(missing_mask, 12.0, 0.0)
+        # Make panel unbalanced (drop some route x hour combinations)
+        df_na = df_na[~((df_na["route_id"] == "route_0") & (df_na["hour_of_day"] >= 5))].copy()
+
+        twfe = TWFEBaselineModel(target_col="delta_t_run")
+        twfe.fit(df_na, ["signalized_intersection_count", "segment_length_meters", "headway_deviation"])
+        self.assertIn("headway_deviation_is_missing", twfe.active_features)
+        self.assertAlmostEqual(twfe.coefficients["headway_deviation_is_missing"], 12.0, delta=3.0)
+
+        # Out-of-sample predict must seamlessly reconstruct the indicator from NaNs
+        preds = twfe.predict(df_na[["route_id", "hour_of_day", "signalized_intersection_count", "segment_length_meters", "headway_deviation"]])
+        self.assertEqual(len(preds), len(df_na))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
     def test_production_feature_mart_twfe(self):
         """Test TWFE fitting on sample from real feature_mart.parquet."""
         mart_path = "data/processed/feature_mart.parquet"

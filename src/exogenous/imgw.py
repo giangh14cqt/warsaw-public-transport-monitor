@@ -105,6 +105,8 @@ class IMGWWeatherHarvester:
                 "wind_speed_ms": wind_speed,
                 "pressure_hpa": pressure,
                 "freezing_rain_flag": freezing_rain,
+                "source": "imgw_live",
+                "wind_speed_unit": "ms",
             }
         except Exception as e:
             logger.warning(f"Error parsing live IMGW record: {e}")
@@ -210,6 +212,8 @@ class IMGWWeatherHarvester:
                         "pressure_hpa": pressure,
                         "visibility_m": visibility,
                         "freezing_rain_flag": freezing_rain,
+                        "source": "imgw_synop",
+                        "wind_speed_unit": "ms",
                     }
                 )
             except Exception:
@@ -236,6 +240,7 @@ class IMGWWeatherHarvester:
             f"latitude={latitude}&longitude={longitude}&"
             f"start_date={start_date}&end_date={end_date}&"
             f"hourly=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m&"
+            f"wind_speed_unit=ms&"
             f"timezone=Europe%2FWarsaw"
         )
         logger.info(
@@ -277,6 +282,8 @@ class IMGWWeatherHarvester:
                         "pressure_hpa": 1013.25,
                         "visibility_m": 10000.0,
                         "freezing_rain_flag": freezing,
+                        "source": "open_meteo",
+                        "wind_speed_unit": "ms",
                     }
                 )
             logger.info(

@@ -90,10 +90,14 @@ def build_date_filter_clause(
     clauses: List[str] = []
 
     if is_epoch_seconds:
+        # to_timestamp(epoch) is TIMESTAMPTZ; AT TIME ZONE 'Europe/Warsaw' returns a naive
+        # local wall-clock TIMESTAMP whose CAST(... AS DATE) is host-timezone independent.
         ts_expr = f"to_timestamp({column_expr}) AT TIME ZONE '{timezone_name}'"
     else:
-        # Check if already timestamp with time zone or timestamp
-        ts_expr = f"{column_expr} AT TIME ZONE '{timezone_name}'"
+        # arrival_ts in feature_mart Parquet is already naive Europe/Warsaw local wall-clock TIMESTAMP.
+        # Do NOT apply AT TIME ZONE to a naive TIMESTAMP (that converts it to TIMESTAMPTZ and shifts
+        # CAST(... AS DATE) into the host's session timezone on UTC servers).
+        ts_expr = f"CAST({column_expr} AS TIMESTAMP)"
 
     if start_date:
         if len(start_date) == 10:
@@ -411,8 +415,8 @@ def inspect_available_ranges(data_dir: Optional[str] = None) -> Dict[str, Any]:
         try:
             m_stats = con.execute(f"""
                 SELECT
-                    MIN(arrival_ts) AT TIME ZONE '{WARSAW_TZ}' as min_local,
-                    MAX(arrival_ts) AT TIME ZONE '{WARSAW_TZ}' as max_local,
+                    MIN(arrival_ts) as min_local,
+                    MAX(arrival_ts) as max_local,
                     COUNT(*) as total_rows,
                     COUNT(DISTINCT trip_id) as n_trips,
                     COUNT(DISTINCT route_id) as n_routes
@@ -452,8 +456,8 @@ def inspect_available_ranges(data_dir: Optional[str] = None) -> Dict[str, Any]:
         try:
             mo_stats = con.execute(f"""
                 SELECT
-                    MIN(arrival_ts) AT TIME ZONE '{WARSAW_TZ}' as min_local,
-                    MAX(arrival_ts) AT TIME ZONE '{WARSAW_TZ}' as max_local,
+                    MIN(arrival_ts) as min_local,
+                    MAX(arrival_ts) as max_local,
                     COUNT(*) as total_rows,
                     COUNT(DISTINCT trip_id) as n_trips,
                     COUNT(DISTINCT route_id) as n_routes

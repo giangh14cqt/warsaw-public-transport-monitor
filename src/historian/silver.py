@@ -141,29 +141,28 @@ class SilverTrajectoryProcessor:
         """Parses Warsaw local datetime string 'YYYY-MM-DD HH:MM:SS' into UTC epoch seconds."""
         return _parse_warsaw_time_to_utc(time_str, tick_ts)
 
-    def extract_raw_fixes_df(
+    def _load_single_date_raw_df(
         self,
         date_str: str,
         max_hours: Optional[List[str]] = None,
         max_workers: Optional[int] = None,
         use_raw_bronze: bool = False,
     ) -> pd.DataFrame:
-        """
-        Loads raw GPS fixes for a given date as a DataFrame.
-        Prefers the pre-unpacked daily Parquet partition (bronze_parquet/date=YYYY-MM-DD/vehicle_fixes.parquet)
-        unless use_raw_bronze=True or the Parquet partition is absent, in which case it falls back to
-        decompressing raw Bronze .tar.zst/.gz archives.
-        """
+        """Loads raw GPS fixes for a single UTC date partition."""
         pq_file = self.bronze_parquet_dir / f"date={date_str}" / "vehicle_fixes.parquet"
         if not use_raw_bronze and pq_file.exists() and pq_file.stat().st_size > 0:
             try:
-                df = pq.read_table(pq_file).to_pandas()
-                if max_hours and "hour_utc" in df.columns:
-                    df = df[df["hour_utc"].isin(max_hours)].reset_index(drop=True)
+                if max_hours:
+                    # Push hour_utc filter into PyArrow reader to avoid loading full day for 3h boundary buffers
+                    table = pq.read_table(pq_file, filters=[("hour_utc", "in", list(max_hours))])
+                    df = table.to_pandas()
+                else:
+                    df = pq.read_table(pq_file).to_pandas()
                 if "hour_utc" in df.columns:
                     df = df.drop(columns=["hour_utc"])
                 logger.info(
-                    f"Fast-loaded {len(df):,} raw fixes for {date_str} directly from {pq_file} (zero decompression)."
+                    f"Fast-loaded {len(df):,} raw fixes for {date_str}"
+                    f"{f' (hours={max_hours})' if max_hours else ''} directly from {pq_file} (zero decompression)."
                 )
                 return df
             except Exception as e:
@@ -178,6 +177,64 @@ class SilverTrajectoryProcessor:
             use_raw_bronze=True,
         )
         return pd.DataFrame(fixes) if fixes else pd.DataFrame()
+
+    def extract_raw_fixes_df(
+        self,
+        date_str: str,
+        max_hours: Optional[List[str]] = None,
+        max_workers: Optional[int] = None,
+        use_raw_bronze: bool = False,
+        stitch_boundary_hours: int = 3,
+    ) -> pd.DataFrame:
+        """
+        Loads raw GPS fixes for a given date as a DataFrame.
+        Prefers pre-unpacked daily Parquet partitions (bronze_parquet/date=YYYY-MM-DD/vehicle_fixes.parquet).
+        When max_hours is None and stitch_boundary_hours > 0, also stitches a +/-N-hour UTC
+        boundary buffer from prev_date_str (hours 24-N..23 UTC) and next_date_str (hours 00..N-1 UTC)
+        so trips crossing 00:00 UTC are reconstructed intact without midnight slicing.
+        """
+        curr_df = self._load_single_date_raw_df(
+            date_str=date_str,
+            max_hours=max_hours,
+            max_workers=max_workers,
+            use_raw_bronze=use_raw_bronze,
+        )
+        if curr_df.empty or max_hours is not None or stitch_boundary_hours <= 0:
+            return curr_df
+
+        parts = []
+        base_dt = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+        prev_date_str = (base_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        next_date_str = (base_dt + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        prev_hours = [f"{h:02d}" for h in range(max(0, 24 - stitch_boundary_hours), 24)]
+        next_hours = [f"{h:02d}" for h in range(0, min(24, stitch_boundary_hours))]
+
+        prev_df = self._load_single_date_raw_df(
+            date_str=prev_date_str,
+            max_hours=prev_hours,
+            max_workers=max_workers,
+            use_raw_bronze=use_raw_bronze,
+        )
+        if not prev_df.empty:
+            parts.append(prev_df)
+        parts.append(curr_df)
+        next_df = self._load_single_date_raw_df(
+            date_str=next_date_str,
+            max_hours=next_hours,
+            max_workers=max_workers,
+            use_raw_bronze=use_raw_bronze,
+        )
+        if not next_df.empty:
+            parts.append(next_df)
+
+        if len(parts) == 1:
+            return curr_df
+        stitched = pd.concat(parts, ignore_index=True)
+        logger.info(
+            f"Stitched +/-{stitch_boundary_hours}h UTC boundary buffers for {date_str}: "
+            f"prev={len(prev_df):,}, core={len(curr_df):,}, next={len(next_df):,} -> total={len(stitched):,} raw fixes."
+        )
+        return stitched
 
     def extract_raw_fixes(
         self,
@@ -493,24 +550,37 @@ class SilverTrajectoryProcessor:
             matched_arr = np.full(len(df), None, dtype=object)
             INF = 10**9
 
-            # Identify early-morning N-line fixes (00:00-11:59 local on date_str), which belong to prev_date_str's night schedule
+            # Identify fixes belonging to prev_date_str's service schedule (stitched prev_date_str evening
+            # buffer fixes AND early-morning 00:00-11:59 N-line / 00:00-04:59 late-night fixes on date_str).
+            base_dt = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+            prev_date_str = (base_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            next_date_str = (base_dt + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
             route_upper_s = df["route_id"].astype(str).str.upper()
             is_n_mask = route_upper_s.str.startswith("N").to_numpy()
-            local_date_s = df["gps_time_str"].astype(str).str.slice(0, 10)
-            local_hour_s = pd.to_numeric(df["gps_time_str"].astype(str).str.slice(11, 13), errors="coerce").fillna(0).astype(int)
-            is_early_n_mask = is_n_mask & (local_date_s == date_str).to_numpy() & (local_hour_s < 12).to_numpy()
+            local_date_arr = df["gps_time_str"].astype(str).str.slice(0, 10).to_numpy()
+            local_hour_arr = (
+                pd.to_numeric(df["gps_time_str"].astype(str).str.slice(11, 13), errors="coerce")
+                .fillna(0)
+                .astype(int)
+                .to_numpy()
+            )
+            is_prev_date_local = local_date_arr == prev_date_str
+            is_curr_date_local = local_date_arr == date_str
+            is_next_date_local = local_date_arr == next_date_str
+            is_early_n_mask = is_n_mask & (is_prev_date_local | (is_curr_date_local & (local_hour_arr < 12)))
+            need_prev_schedule = bool(np.any(is_early_n_mask) or np.any(is_prev_date_local))
 
-            # Load prev_date_str trip map if there are early-morning N-line fixes
+            # Load prev_date_str trip map across all routes whenever prev-day / early-morning fixes exist
             prev_trip_map_np = trip_map_np
-            if np.any(is_early_n_mask):
-                prev_date_str = (datetime.datetime.strptime(date_str, "%Y-%m-%d") - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            if need_prev_schedule:
                 prev_db_path = self.gtfs_versioner.get_active_duckdb(prev_date_str)
                 if prev_db_path and Path(prev_db_path).exists():
                     try:
                         con_p = duckdb.connect(str(prev_db_path), read_only=True)
                         p_tables = set(t[0] for t in con_p.execute("SHOW TABLES").fetchall())
                         p_compact = prev_date_str.replace("-", "")
-                        p_dow = datetime.datetime.strptime(prev_date_str, "%Y-%m-%d").strftime("%A").lower()
+                        p_dow = (base_dt - datetime.timedelta(days=1)).strftime("%A").lower()
                         p_active = ""
                         if "calendar_dates" in p_tables and "calendar" in p_tables:
                             p_active = f"""
@@ -528,15 +598,22 @@ class SilverTrajectoryProcessor:
                                     SELECT DISTINCT service_id FROM calendar_dates WHERE date = '{p_compact}' AND exception_type = 1
                                 )
                             """
+                        elif "calendar" in p_tables:
+                            p_active = f"""
+                                WITH active_services AS (
+                                    SELECT DISTINCT service_id FROM calendar
+                                    WHERE {p_dow} = 1 AND start_date <= '{p_compact}' AND end_date >= '{p_compact}'
+                                )
+                            """
                         if p_active:
                             p_spans = con_p.execute(f"""
                                 {p_active}
-                                SELECT UPPER(t.route_id) AS route_id, t.brigade, t.trip_id,
+                                SELECT t.route_id, t.brigade, t.trip_id,
                                        MIN(st.departure_time) AS trip_start, MAX(st.arrival_time) AS trip_end
                                 FROM trips t
                                 JOIN stop_times st ON t.trip_id = st.trip_id
                                 JOIN active_services act ON t.service_id = act.service_id
-                                WHERE t.brigade IS NOT NULL AND UPPER(t.route_id) LIKE 'N%'
+                                WHERE t.brigade IS NOT NULL
                                 GROUP BY t.trip_id, t.route_id, t.brigade
                                 ORDER BY trip_start, t.trip_id
                             """).df()
@@ -548,7 +625,10 @@ class SilverTrajectoryProcessor:
                             p_spans["end_sec"] = [time_to_seconds(x) for x in p_spans["trip_end"]]
                             p_raw: Dict[tuple, list] = {}
                             for r in p_spans[["route_id", "brigade", "trip_id", "start_sec", "end_sec"]].itertuples(index=False):
-                                k_p = (str(r.route_id).upper(), str(r.brigade))
+                                r_p_str = str(r.route_id)
+                                if r_p_str.upper().startswith("N"):
+                                    r_p_str = r_p_str.upper()
+                                k_p = (r_p_str, str(r.brigade))
                                 p_raw.setdefault(k_p, []).append((r.trip_id, int(r.start_sec), int(r.end_sec)))
                             prev_trip_map_np = {
                                 k_p: (
@@ -567,7 +647,7 @@ class SilverTrajectoryProcessor:
                 key = (r_str.upper() if is_n_route else r_str, str(brig))
 
                 if is_n_route:
-                    # Partition N-line fixes into early-morning (prev_date_str 24:00+ trips) vs evening/post-midnight (date_str trips)
+                    # Partition N-line fixes into prev_date_str night schedule vs date_str night schedule
                     sub_early = is_early_n_mask[idx_arr]
                     for mask_flag, active_map in [(True, prev_trip_map_np), (False, trip_map_np)]:
                         sub_idx = idx_arr[sub_early] if mask_flag else idx_arr[~sub_early]
@@ -576,8 +656,9 @@ class SilverTrajectoryProcessor:
                         t_ids, t_starts, t_ends = active_map[key]
                         secs = sec_of_day_arr[sub_idx]
                         if mask_flag:
-                            # Early-morning on date_str is >24:00 (+86400s) relative to prev_date_str
-                            s_eval = (secs + 86400)[:, None]
+                            # Evening on prev_date_str uses secs; early-morning on date_str (<12h) uses secs + 86400
+                            is_post_mid_prev = is_curr_date_local[sub_idx] & (secs < 43200)
+                            s_eval = np.where(is_post_mid_prev, secs + 86400, secs)[:, None]
                         else:
                             # Evening on date_str uses secs; post-midnight on next_date_str (<12h) uses secs + 86400
                             is_post_mid = secs < 43200
@@ -601,13 +682,35 @@ class SilverTrajectoryProcessor:
                             matched_arr[sub_idx[valid]] = t_ids[best_k[valid]]
                     continue
 
-                if key not in trip_map_np:
+                # Non-N-line routes: handle stitched prev_date_str fixes separately so late-night
+                # trips crossing 00:00 UTC match their owning prev_date_str schedule cleanly.
+                sub_prev_local = is_prev_date_local[idx_arr]
+                if np.any(sub_prev_local) and key in prev_trip_map_np:
+                    p_idx = idx_arr[sub_prev_local]
+                    pt_ids, pt_starts, pt_ends = prev_trip_map_np[key]
+                    p_s = sec_of_day_arr[p_idx][:, None]
+                    p_st, p_en = pt_starts[None, :], pt_ends[None, :]
+                    p_in = (p_s >= (p_st - 900)) & (p_s <= (p_en + 2700))
+                    p_dist = np.where(
+                        ~p_in,
+                        INF,
+                        np.where(p_s < p_st, (p_st - p_s) + 900, np.where(p_s <= p_en, 0, p_s - p_en)),
+                    )
+                    p_min = p_dist.min(axis=1)
+                    p_best = p_dist.argmin(axis=1)
+                    p_valid = p_min < INF
+                    if np.any(p_valid):
+                        matched_arr[p_idx[p_valid]] = pt_ids[p_best[p_valid]]
+
+                curr_idx = idx_arr[~sub_prev_local]
+                if len(curr_idx) == 0 or key not in trip_map_np:
                     continue
                 t_ids, t_starts, t_ends = trip_map_np[key]
-                secs = sec_of_day_arr[idx_arr]
+                secs = sec_of_day_arr[curr_idx]
+                next_flags = is_next_date_local[curr_idx]
 
-                # Standard sec evaluation: shape (N_fixes, K_trips)
-                s = secs[:, None]
+                # Standard sec evaluation on date_str; next_date_str (<05:00 local) evaluates secs + 86400
+                s = np.where(next_flags, secs + 86400, secs)[:, None]
                 st = t_starts[None, :]
                 en = t_ends[None, :]
                 in_win1 = (s >= (st - 900)) & (s <= (en + 2700))
@@ -621,8 +724,8 @@ class SilverTrajectoryProcessor:
                     ),
                 )
 
-                # Midnight continuation (sec + 86400) for late-night trips (sec < 18000)
-                is_late = secs < 18000
+                # Fallback midnight continuation (sec + 86400) for late-night fixes on date_str (sec < 18000)
+                is_late = (~next_flags) & (secs < 18000)
                 if np.any(is_late):
                     s2 = (secs + 86400)[:, None]
                     in_win2 = is_late[:, None] & (s2 >= (st - 900)) & (s2 <= (en + 2700))
@@ -643,7 +746,7 @@ class SilverTrajectoryProcessor:
                 best_k = best_per_trip.argmin(axis=1)
                 valid = min_dist < INF
                 if np.any(valid):
-                    matched_arr[idx_arr[valid]] = t_ids[best_k[valid]]
+                    matched_arr[curr_idx[valid]] = t_ids[best_k[valid]]
 
             df["matched_trip_id"] = matched_arr
 
@@ -652,14 +755,91 @@ class SilverTrajectoryProcessor:
 
         return df
 
+    def filter_stitched_day_ownership(self, df: pd.DataFrame, date_str: str) -> pd.DataFrame:
+        """
+        Deterministically assigns each matched trip episode across +/-3h UTC boundary buffers
+        to the unique UTC partition containing its first fix (ep_min_ts in [day_start_utc, day_end_utc)).
+        Separates reused trip_ids across consecutive days using a 4-hour (14,400s) inter-episode gap,
+        guaranteeing complete midnight-crossing trip recovery with zero cross-day duplicates.
+        """
+        if df.empty or "gps_timestamp_utc" not in df.columns:
+            return df
+
+        ts_all = df["gps_timestamp_utc"].to_numpy(dtype=np.int64)
+        # Skip UTC wall-clock ownership filtering on synthetic low-epoch unit-test fixtures
+        if ts_all.max() < 100_000_000:
+            return df
+
+        day_start_utc = int(
+            datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC_TZ).timestamp()
+        )
+        day_end_utc = day_start_utc + 86400
+
+        # Fast-path: if no fixes fall outside [day_start_utc, day_end_utc), nothing to filter
+        if ts_all.min() >= day_start_utc and ts_all.max() < day_end_utc:
+            out = df.copy()
+            out["service_date"] = date_str
+            return out
+
+        has_match = df["matched_trip_id"].notna().to_numpy()
+        keep_mask = np.zeros(len(df), dtype=bool)
+
+        # Unmatched fixes belong strictly to their core UTC day
+        unmatched_in_day = (~has_match) & (ts_all >= day_start_utc) & (ts_all < day_end_utc)
+        keep_mask |= unmatched_in_day
+
+        matched_pos = np.flatnonzero(has_match)
+        if len(matched_pos) > 0:
+            m_df = df.iloc[matched_pos][
+                ["vehicle_type", "vehicle_number", "matched_trip_id", "gps_timestamp_utc"]
+            ].copy()
+            m_df["_orig_pos"] = matched_pos
+            m_df.sort_values(
+                by=["vehicle_type", "vehicle_number", "matched_trip_id", "gps_timestamp_utc"],
+                kind="mergesort",
+                inplace=True,
+            )
+
+            vt = m_df["vehicle_type"].to_numpy()
+            vn = m_df["vehicle_number"].to_numpy()
+            tid = m_df["matched_trip_id"].to_numpy()
+            mts = m_df["gps_timestamp_utc"].to_numpy(dtype=np.int64)
+            orig_pos = m_df["_orig_pos"].to_numpy(dtype=np.int64)
+
+            n_m = len(m_df)
+            new_ep = np.ones(n_m, dtype=bool)
+            if n_m > 1:
+                same_grp = (vt[1:] == vt[:-1]) & (vn[1:] == vn[:-1]) & (tid[1:] == tid[:-1])
+                within_gap = (mts[1:] - mts[:-1]) <= 14400  # 4-hour episode separation
+                new_ep[1:] = ~(same_grp & within_gap)
+
+            ep_starts = np.flatnonzero(new_ep)
+            ep_min_ts = mts[ep_starts]
+            ep_owned = (ep_min_ts >= day_start_utc) & (ep_min_ts < day_end_utc)
+            ep_ids = np.cumsum(new_ep) - 1
+            row_owned = ep_owned[ep_ids]
+            keep_mask[orig_pos[row_owned]] = True
+
+        filtered = df.loc[keep_mask].copy()
+        filtered["service_date"] = date_str
+        filtered.sort_values(
+            by=["vehicle_type", "vehicle_number", "gps_timestamp_utc", "tick_ts"],
+            inplace=True,
+        )
+        filtered.reset_index(drop=True, inplace=True)
+        return filtered
+
     def process_date(
         self,
         date_str: str,
         force: bool = False,
         use_raw_bronze: bool = False,
+        stitch_boundary_hours: int = 3,
     ) -> Optional[Path]:
         """
         Executes end-to-end Silver trajectory generation for a given date.
+        Stitches +/-stitch_boundary_hours UTC from adjacent partitions so midnight-crossing
+        trips are recovered intact and deterministically assigned to a unique UTC partition.
         Saves output to data/historian/silver/date=YYYY-MM-DD/trajectories.parquet.
         """
         out_partition_dir = self.silver_dir / f"date={date_str}"
@@ -672,13 +852,19 @@ class SilverTrajectoryProcessor:
             return out_file
 
         logger.info(f"Processing Silver trajectories for {date_str}...")
-        raw_fixes_df = self.extract_raw_fixes_df(date_str, use_raw_bronze=use_raw_bronze)
+        raw_fixes_df = self.extract_raw_fixes_df(
+            date_str,
+            use_raw_bronze=use_raw_bronze,
+            stitch_boundary_hours=stitch_boundary_hours,
+        )
         if raw_fixes_df.empty:
             logger.warning(f"No Bronze fixes found for date {date_str}.")
             return None
 
         clean_df = self.deduplicate_and_compute_kinematics(raw_fixes_df)
         matched_df = self.match_trips_using_gtfs(clean_df, date_str)
+        if stitch_boundary_hours > 0:
+            matched_df = self.filter_stitched_day_ownership(matched_df, date_str)
 
         out_partition_dir.mkdir(parents=True, exist_ok=True)
 

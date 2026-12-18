@@ -12,6 +12,7 @@ and mixed-traffic lane capacity for transport delay attribution modeling.
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import duckdb
@@ -62,6 +63,385 @@ class OSMCorridorExtractor:
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.cache_dir, exist_ok=True)
         self.output_parquet = os.path.join(self.data_dir, "osm_corridor_segments.parquet")
+
+    @staticmethod
+    def _parse_osm_lanes(tags: Dict[str, Any]) -> Optional[int]:
+        """Parse integer lane count from OSM way tags, clamped to [1, 6]."""
+        raw = tags.get("lanes")
+        if raw is not None:
+            m = re.search(r"\d+", str(raw))
+            if m:
+                v = int(m.group())
+                if 1 <= v <= 8:
+                    return min(v, 6)
+        lf = tags.get("lanes:forward")
+        lb = tags.get("lanes:backward")
+        if lf and lb:
+            mf = re.search(r"\d+", str(lf))
+            mb = re.search(r"\d+", str(lb))
+            if mf and mb:
+                v = int(mf.group()) + int(mb.group())
+                if 1 <= v <= 8:
+                    return min(v, 6)
+        return None
+
+    @staticmethod
+    def _has_osm_bus_row(tags: Dict[str, Any]) -> bool:
+        """Detect genuine OSM dedicated bus/PSV lanes, busways, or transit-designated streets."""
+        if tags.get("highway") == "busway":
+            return True
+        for k in ("busway", "busway:left", "busway:right", "busway:both"):
+            if tags.get(k) in ("lane", "opposite_lane", "share_busway", "yes"):
+                return True
+        for k in (
+            "lanes:bus",
+            "lanes:bus:forward",
+            "lanes:bus:backward",
+            "lanes:psv",
+            "lanes:psv:forward",
+            "lanes:psv:backward",
+            "lanes:bus:conditional",
+            "lanes:psv:conditional",
+        ):
+            v = tags.get(k)
+            if v and re.search(r"[1-9]", str(v)):
+                return True
+        for k in (
+            "bus:lanes",
+            "bus:lanes:forward",
+            "bus:lanes:backward",
+            "bus:lanes:conditional",
+            "bus:lanes:forward:conditional",
+            "bus:lanes:backward:conditional",
+            "psv:lanes",
+            "psv:lanes:forward",
+            "psv:lanes:backward",
+            "psv:lanes:conditional",
+            "psv:lanes:forward:conditional",
+            "psv:lanes:backward:conditional",
+        ):
+            v = str(tags.get(k, "")).lower()
+            if "designated" in v or "yes" in v or "official" in v:
+                return True
+        if tags.get("highway") in (
+            "primary",
+            "secondary",
+            "tertiary",
+            "unclassified",
+            "residential",
+            "service",
+        ) and (tags.get("bus") == "designated" or tags.get("psv") == "designated"):
+            if tags.get("service") not in ("parking_aisle", "driveway"):
+                return True
+        return False
+
+    @staticmethod
+    def _pt_to_poly_min_dist_sq(px: float, py: float, poly_x, poly_y) -> float:
+        """Minimum squared Euclidean distance (m^2) from point (px, py) to polyline."""
+        n = len(poly_x)
+        if n == 0:
+            return 1e18
+        if n == 1:
+            return (px - poly_x[0]) ** 2 + (py - poly_y[0]) ** 2
+        best = 1e18
+        for i in range(n - 1):
+            x1, y1 = poly_x[i], poly_y[i]
+            x2, y2 = poly_x[i + 1], poly_y[i + 1]
+            dx = x2 - x1
+            dy = y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-6:
+                d2 = (px - x1) ** 2 + (py - y1) ** 2
+            else:
+                t = ((px - x1) * dx + (py - y1) * dy) / l2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                d2 = (px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2
+            if d2 < best:
+                best = d2
+        return best
+
+    def load_or_build_osm_ways_cache(self, rebuild_from_json: bool = False) -> pd.DataFrame:
+        """
+        Load cached citywide OSM ways Parquet (bus lanes, lanes, tram tracks, embedded rails).
+        Builds it offline from cached Overpass JSON dumps if present; returns empty DataFrame
+        when no cache exists so unit tests remain 100% offline.
+        """
+        import json
+
+        cache_pq = os.path.join(self.cache_dir, "osm_warsaw_ways.parquet")
+        if not rebuild_from_json and os.path.exists(cache_pq):
+            try:
+                return pd.read_parquet(cache_pq)
+            except Exception as e:
+                logger.warning(f"Failed reading cached OSM ways {cache_pq}: {e}")
+
+        json_files = [
+            os.path.join(self.cache_dir, name)
+            for name in (
+                "overpass_warsaw_transit_ways.json",
+                "overpass_warsaw_bus_cond_ways.json",
+                "overpass_warsaw_lanes_ways.json",
+            )
+            if os.path.exists(os.path.join(self.cache_dir, name))
+        ]
+        if not json_files:
+            return pd.DataFrame()
+
+        m_lat, m_lon = 111271.72, 68325.49
+        lat0, lon0 = 52.23, 21.01
+        ways_by_id: Dict[int, Dict[str, Any]] = {}
+        for jf in json_files:
+            try:
+                with open(jf, encoding="utf-8") as f:
+                    for e in json.load(f).get("elements", []):
+                        if e.get("type") != "way" or not e.get("geometry"):
+                            continue
+                        wid = int(e["id"])
+                        if wid not in ways_by_id:
+                            ways_by_id[wid] = {
+                                "tags": dict(e.get("tags", {})),
+                                "geometry": e["geometry"],
+                            }
+                        else:
+                            ways_by_id[wid]["tags"].update(e.get("tags", {}))
+            except Exception as e:
+                logger.warning(f"Error reading Overpass cache {jf}: {e}")
+
+        if not ways_by_id:
+            return pd.DataFrame()
+
+        rows = []
+        for wid, w in ways_by_id.items():
+            tg = w["tags"]
+            geom = w["geometry"]
+            xs = [round((pt["lon"] - lon0) * m_lon, 1) for pt in geom]
+            ys = [round((pt["lat"] - lat0) * m_lat, 1) for pt in geom]
+            is_bus = self._has_osm_bus_row(tg)
+            is_tram = tg.get("railway") == "tram"
+            is_emb = tg.get("embedded_rails") in ("tram", "yes")
+            layer_val = str(tg.get("layer", "0") or "0").strip()
+            is_mixed_road = (
+                tg.get("highway")
+                in ("primary", "secondary", "tertiary", "unclassified", "residential", "living_street")
+                and not is_bus
+                and tg.get("motor_vehicle") not in ("no", "private", "destination")
+                and tg.get("access") not in ("no", "private", "psv")
+            )
+            rows.append(
+                {
+                    "osmid": wid,
+                    "name": str(tg.get("name", "") or ""),
+                    "highway": str(tg.get("highway", "") or ""),
+                    "layer": layer_val,
+                    "is_bus_row": bool(is_bus),
+                    "is_tram": bool(is_tram),
+                    "is_embedded_rails": bool(is_emb),
+                    "is_mixed_road": bool(is_mixed_road),
+                    "lanes": self._parse_osm_lanes(tg),
+                    "min_x": float(min(xs)),
+                    "max_x": float(max(xs)),
+                    "min_y": float(min(ys)),
+                    "max_y": float(max(ys)),
+                    "xs": xs,
+                    "ys": ys,
+                }
+            )
+
+        df_w = pd.DataFrame(rows)
+        # Detect street-running tram tracks collinear (<=2.5m on same layer) with mixed-traffic roads
+        tram_idx = df_w.index[df_w["is_tram"]].tolist()
+        mixed_df = df_w[df_w["is_mixed_road"]].reset_index(drop=True)
+        if tram_idx and not mixed_df.empty:
+            mx0 = mixed_df["min_x"].to_numpy()
+            mx1 = mixed_df["max_x"].to_numpy()
+            my0 = mixed_df["min_y"].to_numpy()
+            my1 = mixed_df["max_y"].to_numpy()
+            m_xs = mixed_df["xs"].tolist()
+            m_ys = mixed_df["ys"].tolist()
+            m_layers = mixed_df["layer"].tolist()
+
+            for ti in tram_idx:
+                xs_t = df_w.at[ti, "xs"]
+                ys_t = df_w.at[ti, "ys"]
+                t_layer = df_w.at[ti, "layer"]
+                if len(xs_t) < 2:
+                    continue
+                idxs = [max(0, len(xs_t) // 4), len(xs_t) // 2, min(len(xs_t) - 1, (3 * len(xs_t)) // 4)]
+                tx0, tx1 = df_w.at[ti, "min_x"], df_w.at[ti, "max_x"]
+                ty0, ty1 = df_w.at[ti, "min_y"], df_w.at[ti, "max_y"]
+                cand = np.flatnonzero(
+                    (mx1 >= tx0 - 3.0) & (mx0 <= tx1 + 3.0) & (my1 >= ty0 - 3.0) & (my0 <= ty1 + 3.0)
+                )
+                if len(cand) == 0:
+                    continue
+                matched_pts = 0
+                for pi in idxs:
+                    px, py = xs_t[pi], ys_t[pi]
+                    for ci in cand:
+                        if m_layers[ci] != t_layer:
+                            continue
+                        if mx0[ci] - 2.5 <= px <= mx1[ci] + 2.5 and my0[ci] - 2.5 <= py <= my1[ci] + 2.5:
+                            if self._pt_to_poly_min_dist_sq(px, py, m_xs[ci], m_ys[ci]) <= 2.5 ** 2:
+                                matched_pts += 1
+                                break
+                if matched_pts == 3:
+                    df_w.at[ti, "is_embedded_rails"] = True
+
+        df_w.to_parquet(cache_pq, index=False, compression="snappy")
+        logger.info(
+            f"Cached {len(df_w):,} Warsaw OSM ways to {cache_pq} "
+            f"(bus_row={df_w['is_bus_row'].sum()}, tram={df_w['is_tram'].sum()}, "
+            f"embedded_rails={df_w['is_embedded_rails'].sum()}, lanes={df_w['lanes'].notna().sum()})"
+        )
+        return df_w
+
+    def _match_links_to_osm_ways(
+        self,
+        s1_lats: np.ndarray,
+        s1_lons: np.ndarray,
+        s2_lats: np.ndarray,
+        s2_lons: np.ndarray,
+        is_tram_arr: np.ndarray,
+        osm_ways_df: pd.DataFrame,
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, int]]:
+        """
+        Spatially match each stop-to-stop link against cached OSM ways in Warsaw metric projection
+        to derive genuine segment-level `is_dedicated_right_of_way` (bus lanes & tram segregation)
+        and `lane_capacity` (OSM `lanes` tag).
+        """
+        n_links = len(s1_lats)
+        m_lat, m_lon = 111271.72, 68325.49
+        lat0, lon0 = 52.23, 21.01
+
+        bus_df = osm_ways_df[osm_ways_df["is_bus_row"]].reset_index(drop=True)
+        emb_df = osm_ways_df[osm_ways_df["is_embedded_rails"]].reset_index(drop=True)
+        lane_df = osm_ways_df[osm_ways_df["lanes"].notna()].reset_index(drop=True)
+
+        bx0, bx1 = bus_df["min_x"].to_numpy(), bus_df["max_x"].to_numpy()
+        by0, by1 = bus_df["min_y"].to_numpy(), bus_df["max_y"].to_numpy()
+        b_xs, b_ys = bus_df["xs"].tolist(), bus_df["ys"].tolist()
+
+        ex0, ex1 = emb_df["min_x"].to_numpy(), emb_df["max_x"].to_numpy()
+        ey0, ey1 = emb_df["min_y"].to_numpy(), emb_df["max_y"].to_numpy()
+        e_xs, e_ys = emb_df["xs"].tolist(), emb_df["ys"].tolist()
+
+        lx0, lx1 = lane_df["min_x"].to_numpy(), lane_df["max_x"].to_numpy()
+        ly0, ly1 = lane_df["min_y"].to_numpy(), lane_df["max_y"].to_numpy()
+        l_xs, l_ys = lane_df["xs"].tolist(), lane_df["ys"].tolist()
+        l_vals = lane_df["lanes"].astype(int).to_numpy()
+
+        row_out = np.zeros(n_links, dtype=bool)
+        lanes_out = np.full(n_links, 2, dtype=int)
+        stats = {
+            "bus_row_matched": 0,
+            "tram_segregated": 0,
+            "tram_street_running": 0,
+            "lanes_osm_matched": 0,
+        }
+
+        buf_bus = 25.0
+        buf_bus_sq = buf_bus ** 2
+        buf_emb = 14.0
+        buf_emb_sq = buf_emb ** 2
+        buf_lane = 25.0
+        buf_lane_sq = buf_lane ** 2
+
+        for i in range(n_links):
+            x1 = (s1_lons[i] - lon0) * m_lon
+            y1 = (s1_lats[i] - lat0) * m_lat
+            x2 = (s2_lons[i] - lon0) * m_lon
+            y2 = (s2_lats[i] - lat0) * m_lat
+            seg_len = float(np.hypot(x2 - x1, y2 - y1))
+
+            # Interior sample points every ~40m (5 to 15 samples, excluding 10% endpoints near junctions)
+            n_pts = max(5, min(15, int(seg_len / 40.0) + 1))
+            ts = np.linspace(0.10, 0.90, n_pts)
+            pxs = x1 + ts * (x2 - x1)
+            pys = y1 + ts * (y2 - y1)
+            s_min_x, s_max_x = float(pxs.min()), float(pxs.max())
+            s_min_y, s_max_y = float(pys.min()), float(pys.max())
+
+            # 1. Match bus-lane / busway ways along segment
+            bus_hits = 0
+            if len(bx0) > 0:
+                b_cand = np.flatnonzero(
+                    (bx1 >= s_min_x - buf_bus)
+                    & (bx0 <= s_max_x + buf_bus)
+                    & (by1 >= s_min_y - buf_bus)
+                    & (by0 <= s_max_y + buf_bus)
+                )
+                if len(b_cand) > 0:
+                    for pi in range(n_pts):
+                        px, py = float(pxs[pi]), float(pys[pi])
+                        for ci in b_cand:
+                            if bx0[ci] - buf_bus <= px <= bx1[ci] + buf_bus and by0[ci] - buf_bus <= py <= by1[ci] + buf_bus:
+                                if self._pt_to_poly_min_dist_sq(px, py, b_xs[ci], b_ys[ci]) <= buf_bus_sq:
+                                    bus_hits += 1
+                                    break
+            bus_overlap = bus_hits / n_pts
+
+            # 2. Dedicated ROW determination (mode-aware)
+            if is_tram_arr[i]:
+                emb_hits = 0
+                if len(ex0) > 0 and bus_overlap < 0.30:
+                    e_cand = np.flatnonzero(
+                        (ex1 >= s_min_x - buf_emb)
+                        & (ex0 <= s_max_x + buf_emb)
+                        & (ey1 >= s_min_y - buf_emb)
+                        & (ey0 <= s_max_y + buf_emb)
+                    )
+                    if len(e_cand) > 0:
+                        for pi in range(n_pts):
+                            px, py = float(pxs[pi]), float(pys[pi])
+                            for ci in e_cand:
+                                if ex0[ci] - buf_emb <= px <= ex1[ci] + buf_emb and ey0[ci] - buf_emb <= py <= ey1[ci] + buf_emb:
+                                    if self._pt_to_poly_min_dist_sq(px, py, e_xs[ci], e_ys[ci]) <= buf_emb_sq:
+                                        emb_hits += 1
+                                        break
+                if (emb_hits / n_pts) >= 0.30 and bus_overlap < 0.30:
+                    row_out[i] = False  # Street-running mixed-traffic tramway
+                    stats["tram_street_running"] += 1
+                else:
+                    row_out[i] = True   # Segregated tram track or PAT bus+tram lane
+                    stats["tram_segregated"] += 1
+            else:
+                if bus_overlap >= 0.30:
+                    row_out[i] = True
+                    stats["bus_row_matched"] += 1
+                else:
+                    row_out[i] = False
+
+            # 3. Genuine OSM `lanes` tag matching
+            if len(lx0) > 0:
+                l_cand = np.flatnonzero(
+                    (lx1 >= s_min_x - buf_lane)
+                    & (lx0 <= s_max_x + buf_lane)
+                    & (ly1 >= s_min_y - buf_lane)
+                    & (ly0 <= s_max_y + buf_lane)
+                )
+                if len(l_cand) > 0:
+                    lane_votes: Dict[int, int] = {}
+                    for pi in range(n_pts):
+                        px, py = float(pxs[pi]), float(pys[pi])
+                        best_d2 = buf_lane_sq
+                        best_lane = 0
+                        for ci in l_cand:
+                            if lx0[ci] - buf_lane <= px <= lx1[ci] + buf_lane and ly0[ci] - buf_lane <= py <= ly1[ci] + buf_lane:
+                                d2 = self._pt_to_poly_min_dist_sq(px, py, l_xs[ci], l_ys[ci])
+                                if d2 <= best_d2:
+                                    best_d2 = d2
+                                    best_lane = int(l_vals[ci])
+                        if best_lane > 0:
+                            lane_votes[best_lane] = lane_votes.get(best_lane, 0) + 1
+                    if lane_votes:
+                        # Modal lane count across segment sample points (tie-break: higher lane count)
+                        lanes_out[i] = max(lane_votes.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                        stats["lanes_osm_matched"] += 1
+
+        return row_out, lanes_out, stats
 
     @staticmethod
     def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -152,6 +532,11 @@ class OSMCorridorExtractor:
                 cum_dists = np.concatenate([[0.0], np.cumsum(dists)])
             shape_groups[s_id] = (lats, lons, cum_dists)
 
+        # Warsaw equirectangular metric factors at 52.23°N (matches src/historian/matching/geometry.py)
+        m_per_deg_lat = 111271.72
+        m_per_deg_lon = 68325.49
+        max_snap_sq = 120.0 ** 2
+
         pair_lengths = []
         for s_id, group in shape_stops_df.groupby("shape_id", sort=False):
             if s_id not in shape_groups:
@@ -163,20 +548,38 @@ class OSMCorridorExtractor:
             stop_ids = group["stop_id"].values
             curr_idx = 0
             stop_shape_dists = []
+            stop_coords = []
 
             for sid in stop_ids:
                 if sid not in stops_df.index:
                     stop_shape_dists.append(None)
+                    stop_coords.append(None)
                     continue
                 slat = stops_df.loc[sid, "lat"]
                 slon = stops_df.loc[sid, "lon"]
                 if isinstance(slat, pd.Series):
                     slat, slon = slat.iloc[0], slon.iloc[0]
+                slat_f, slon_f = float(slat), float(slon)
+                stop_coords.append((slat_f, slon_f))
 
                 sub_lats = sh_lats[curr_idx:]
                 sub_lons = sh_lons[curr_idx:]
-                d_sq = (sub_lats - slat) ** 2 + (sub_lons - slon) ** 2
-                best_rel = int(np.argmin(d_sq))
+                d_sq_m = ((sub_lats - slat_f) * m_per_deg_lat) ** 2 + (
+                    (sub_lons - slon_f) * m_per_deg_lon
+                ) ** 2
+                within_snap = np.flatnonzero(d_sq_m <= max_snap_sq)
+                if len(within_snap) > 0:
+                    # Select first contiguous cluster within 120m to prevent jumping to return leg of loops
+                    c_end = 0
+                    while (
+                        c_end + 1 < len(within_snap)
+                        and within_snap[c_end + 1] - within_snap[c_end] <= 5
+                    ):
+                        c_end += 1
+                    cluster = within_snap[: c_end + 1]
+                    best_rel = int(cluster[int(np.argmin(d_sq_m[cluster]))])
+                else:
+                    best_rel = int(np.argmin(d_sq_m))
                 best_idx = curr_idx + best_rel
                 curr_idx = best_idx
                 stop_shape_dists.append(cum_d[best_idx])
@@ -184,8 +587,17 @@ class OSMCorridorExtractor:
             for i in range(len(stop_ids) - 1):
                 d1 = stop_shape_dists[i]
                 d2 = stop_shape_dists[i + 1]
-                if d1 is not None and d2 is not None and d2 >= d1:
-                    pair_lengths.append((stop_ids[i], stop_ids[i + 1], d2 - d1))
+                c1 = stop_coords[i]
+                c2 = stop_coords[i + 1]
+                if d1 is not None and d2 is not None and c1 is not None and c2 is not None and d2 >= d1:
+                    path_len = float(d2 - d1)
+                    seg_len = cls.haversine_distance(c1[0], c1[1], c2[0], c2[1])
+                    # Reject car-routed GTFS detour artifacts / loop jumps
+                    if seg_len >= 50.0 and path_len > 3.0 * seg_len:
+                        continue
+                    if seg_len < 50.0 and path_len > max(3.0 * seg_len, 100.0):
+                        continue
+                    pair_lengths.append((str(stop_ids[i]), str(stop_ids[i + 1]), path_len))
 
         if not pair_lengths:
             return pd.DataFrame(
@@ -336,10 +748,18 @@ class OSMCorridorExtractor:
         if signals_df.empty:
             return 0
 
-        min_lat = min(lat1, lat2) - buffer_degrees
-        max_lat = max(lat1, lat2) + buffer_degrees
-        min_lon = min(lon1, lon2) - buffer_degrees
-        max_lon = max(lon1, lon2) + buffer_degrees
+        # Isotropic metric point-to-segment distance check at Warsaw latitude (52.23°N)
+        m_per_deg_lat = 111271.72
+        m_per_deg_lon = 68325.49
+        buffer_m = buffer_degrees * m_per_deg_lat
+        buffer_m_sq = buffer_m ** 2
+        buffer_lat = buffer_m / m_per_deg_lat
+        buffer_lon = buffer_m / m_per_deg_lon
+
+        min_lat = min(lat1, lat2) - buffer_lat
+        max_lat = max(lat1, lat2) + buffer_lat
+        min_lon = min(lon1, lon2) - buffer_lon
+        max_lon = max(lon1, lon2) + buffer_lon
 
         sub = signals_df[
             (signals_df["lat"] >= min_lat)
@@ -350,9 +770,8 @@ class OSMCorridorExtractor:
         if sub.empty:
             return 0
 
-        # Point-to-segment distance check
-        p1 = np.array([lon1, lat1])
-        p2 = np.array([lon2, lat2])
+        p1 = np.array([lon1 * m_per_deg_lon, lat1 * m_per_deg_lat])
+        p2 = np.array([lon2 * m_per_deg_lon, lat2 * m_per_deg_lat])
         v = p2 - p1
         v_len_sq = np.dot(v, v)
 
@@ -361,12 +780,12 @@ class OSMCorridorExtractor:
 
         signals_in_buffer = 0
         for _, s in sub.iterrows():
-            p = np.array([s["lon"], s["lat"]])
+            p = np.array([s["lon"] * m_per_deg_lon, s["lat"] * m_per_deg_lat])
             # Project point p onto segment [p1, p2]
             t = np.clip(np.dot(p - p1, v) / v_len_sq, 0.0, 1.0)
             proj = p1 + t * v
             dist_sq = np.sum((p - proj) ** 2)
-            if dist_sq <= (buffer_degrees**2):
+            if dist_sq <= buffer_m_sq:
                 signals_in_buffer += 1
 
         return signals_in_buffer
@@ -607,17 +1026,65 @@ class OSMCorridorExtractor:
         links_df["segment_length_meters"] = dists
 
         # Integrate GTFS shape path length & geometric tortuosity
+        links_df["stop_id_prev"] = links_df["stop_id_prev"].astype(str)
+        links_df["stop_id_curr"] = links_df["stop_id_curr"].astype(str)
         shape_pairs_df = self.compute_shape_path_lengths(gtfs_dir)
         if not shape_pairs_df.empty:
+            shape_pairs_df["stop_id_prev"] = shape_pairs_df["stop_id_prev"].astype(str)
+            shape_pairs_df["stop_id_curr"] = shape_pairs_df["stop_id_curr"].astype(str)
             links_df = links_df.merge(
                 shape_pairs_df, on=["stop_id_prev", "stop_id_curr"], how="left"
             )
         else:
             links_df["actual_path_length_meters"] = np.nan
 
-        links_df["actual_path_length_meters"] = np.where(
+        # Also enrich with clean Zbiorkom Track B GTFS shapes (2026_10_18+) when available,
+        # which avoid car-routed U-turn detours on tram-only PAT corridors in legacy 2026_10_11 shapes.
+        try:
+            from src.core.stop_mapper import load_canonical_stop_mapping
+
+            ztm_to_slug, _ = load_canonical_stop_mapping()
+            links_df["slug_prev"] = links_df["stop_id_prev"].map(ztm_to_slug)
+            links_df["slug_curr"] = links_df["stop_id_curr"].map(ztm_to_slug)
+
+            zbk_shape_dirs = [
+                d
+                for d in ("data/gtfs/2026_10_18", "data/gtfs/2026_10_28")
+                if os.path.exists(os.path.join(d, "shapes.txt"))
+                and os.path.exists(os.path.join(d, "stops.txt"))
+            ]
+            if zbk_shape_dirs:
+                zbk_shapes = self.compute_shape_path_lengths(zbk_shape_dirs[0]).rename(
+                    columns={
+                        "stop_id_prev": "slug_prev",
+                        "stop_id_curr": "slug_curr",
+                        "actual_path_length_meters": "zbk_path_length_meters",
+                    }
+                )
+                if not zbk_shapes.empty:
+                    links_df = links_df.merge(
+                        zbk_shapes, on=["slug_prev", "slug_curr"], how="left"
+                    )
+                    # Prefer clean Track B shape distance whenever valid (>= segment_length)
+                    use_zbk = links_df["zbk_path_length_meters"].notna() & (
+                        links_df["zbk_path_length_meters"] >= links_df["segment_length_meters"] * 0.85
+                    )
+                    links_df["actual_path_length_meters"] = np.where(
+                        use_zbk,
+                        np.maximum(links_df["zbk_path_length_meters"], links_df["segment_length_meters"]),
+                        links_df["actual_path_length_meters"],
+                    )
+                    links_df.drop(columns=["zbk_path_length_meters"], inplace=True)
+        except Exception as e:
+            logger.debug(f"Skipping Track B Zbiorkom shape enrichment: {e}")
+
+        invalid_path = (
             links_df["actual_path_length_meters"].isna()
-            | (links_df["actual_path_length_meters"] < links_df["segment_length_meters"]),
+            | (links_df["actual_path_length_meters"] < links_df["segment_length_meters"])
+            | (links_df["actual_path_length_meters"] > 3.0 * np.maximum(links_df["segment_length_meters"], 1.0))
+        )
+        links_df["actual_path_length_meters"] = np.where(
+            invalid_path,
             links_df["segment_length_meters"],
             np.round(links_df["actual_path_length_meters"], 1),
         )
@@ -677,8 +1144,8 @@ class OSMCorridorExtractor:
         s2_streets = stops_df.loc[links_df["stop_id_curr"], "street"].values
 
         corridor_names = []
-        dedicated_row = []
-        lane_capacity = []
+        fallback_row = []
+        fallback_lanes = []
 
         for i in range(len(links_df)):
             st1 = str(s1_streets[i]).lower()
@@ -699,9 +1166,16 @@ class OSMCorridorExtractor:
                 lanes = 2
             elif "towarow" in st1 or "towarow" in st2 or "okopow" in st1 or "okopow" in st2:
                 c_name = "towarowa_okopowa"
-                row = True
+                row = is_tram
                 lanes = 3
-            elif "łazienkowsk" in st1 or "łazienkowsk" in st2 or "stanów zjednoczonych" in st1 or "wawelsk" in st1:
+            elif (
+                "łazienkowsk" in st1
+                or "łazienkowsk" in st2
+                or "stanów zjednoczonych" in st1
+                or "stanów zjednoczonych" in st2
+                or "wawelsk" in st1
+                or "wawelsk" in st2
+            ):
                 c_name = "trasa_lazienkowska"
                 row = True
                 lanes = 3
@@ -717,33 +1191,78 @@ class OSMCorridorExtractor:
                 c_name = "modlinska"
                 row = True
                 lanes = 3
-            elif "wisłostrad" in st1 or "czerniakowsk" in st1 or "wybrzeże" in st1:
+            elif (
+                "wisłostrad" in st1
+                or "wisłostrad" in st2
+                or "czerniakowsk" in st1
+                or "czerniakowsk" in st2
+                or "wybrzeże" in st1
+                or "wybrzeże" in st2
+            ):
                 c_name = "wislostrada"
-                row = False
+                row = is_tram
                 lanes = 3
-            elif "kasprzak" in st1 or "prost" in st1:
+            elif (
+                "kasprzak" in st1
+                or "kasprzak" in st2
+                or "prost" in st1
+                or "prost" in st2
+            ):
                 c_name = "prosta_kasprzaka"
-                row = True
+                row = is_tram
                 lanes = 3
             elif "marszałkowsk" in st1 or "marszałkowsk" in st2:
                 c_name = "marszalkowska"
                 row = is_tram
                 lanes = 3
-            elif "jana pawła" in st1 or "chałubińsk" in st1 or "niepodległoś" in st1:
+            elif (
+                "jana pawła" in st1
+                or "jana pawła" in st2
+                or "chałubińsk" in st1
+                or "chałubińsk" in st2
+                or "niepodległoś" in st1
+                or "niepodległoś" in st2
+            ):
                 c_name = "al_jana_pawla_ii"
                 row = is_tram
                 lanes = 3
             else:
                 c_name = None
                 row = is_tram
-                lanes = 2 if dists[i] < 1500 else 3
+                lanes = 2
 
             if is_tram:
                 row = True
 
             corridor_names.append(c_name)
-            dedicated_row.append(row)
-            lane_capacity.append(lanes)
+            fallback_row.append(row)
+            fallback_lanes.append(lanes)
+
+        # Prefer true citywide OSM way topology (bus:lanes, lanes:psv, busway, lanes, embedded_rails)
+        osm_ways_df = self.load_or_build_osm_ways_cache()
+        if not osm_ways_df.empty:
+            is_tram_arr = (links_df["is_tram_link"].to_numpy() == 1)
+            osm_row, osm_lanes, osm_stats = self._match_links_to_osm_ways(
+                s1_lats=s1_lats,
+                s1_lons=s1_lons,
+                s2_lats=s2_lats,
+                s2_lons=s2_lons,
+                is_tram_arr=is_tram_arr,
+                osm_ways_df=osm_ways_df,
+            )
+            dedicated_row = osm_row.tolist()
+            lane_capacity = osm_lanes.tolist()
+            logger.info(
+                f"Matched citywide OSM way topology across {len(links_df):,} links: "
+                f"bus_row={osm_stats['bus_row_matched']:,}, "
+                f"tram_segregated={osm_stats['tram_segregated']:,}, "
+                f"tram_street_running={osm_stats['tram_street_running']:,}, "
+                f"osm_lanes_matched={osm_stats['lanes_osm_matched']:,} "
+                f"({osm_stats['lanes_osm_matched'] * 100.0 / max(1, len(links_df)):.1f}%)"
+            )
+        else:
+            dedicated_row = fallback_row
+            lane_capacity = fallback_lanes
 
         links_df["corridor_name"] = corridor_names
         links_df["is_dedicated_right_of_way"] = dedicated_row
@@ -766,8 +1285,10 @@ class OSMCorridorExtractor:
             "signalized_intersection_count",
             "lane_capacity",
         ]
+        if "slug_prev" in links_df.columns and "slug_curr" in links_df.columns:
+            cols = cols + ["slug_prev", "slug_curr"]
         result_df = links_df[cols].copy()
-        if os.path.exists(self.output_parquet):
+        if ("slug_prev" not in result_df.columns or "slug_curr" not in result_df.columns) and os.path.exists(self.output_parquet):
             try:
                 old_df = pd.read_parquet(self.output_parquet)
                 if "slug_prev" in old_df.columns and "slug_curr" in old_df.columns:
@@ -879,6 +1400,15 @@ def extract_default_corridors(
         df_segments = extractor.process_corridors()
     if not df_segments.empty:
         extractor.save_segments(df_segments)
+        try:
+            from src.core.stop_mapper import enrich_osm_segments_with_slugs
+
+            enrich_osm_segments_with_slugs(
+                osm_parquet_path=extractor.output_parquet,
+                output_path=extractor.output_parquet,
+            )
+        except Exception as e:
+            logger.warning(f"Could not enrich OSM segments with canonical slugs: {e}")
     return extractor.output_parquet
 
 

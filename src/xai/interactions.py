@@ -60,20 +60,18 @@ class InteractionQuantifier:
         return self.explainer
 
     def _clean_data(self, data: pd.DataFrame, features: List[str]) -> pd.DataFrame:
-        """Prepare clean numeric copy of features."""
+        """Prepare clean copy of features while preserving category dtypes and native NaNs."""
         if self.gbm_wrapper is not None:
             X, _ = self.gbm_wrapper._prepare_data(data[features], features, is_training=False)
         else:
             X = data[features].copy()
         for c in X.columns:
-            if X[c].dtype == bool:
+            if X[c].dtype == bool or str(X[c].dtype) == "boolean":
                 X[c] = X[c].astype(float)
             elif str(X[c].dtype) == "category":
-                X[c] = X[c].cat.codes.astype(float)
+                continue
             elif X[c].dtype == object:
-                X[c] = pd.to_numeric(X[c], errors="coerce").fillna(0.0)
-            elif X[c].isna().any():
-                X[c] = X[c].fillna(0.0)
+                X[c] = pd.to_numeric(X[c], errors="coerce")
         return X
 
     def compute_interaction_matrix(
@@ -83,35 +81,31 @@ class InteractionQuantifier:
         max_samples: int = 500,
         random_state: int = 42,
         coalesce_precipitation: bool = True,
+        sample_weight: Optional[Any] = None,
     ) -> Tuple[np.ndarray, List[str]]:
         """
-        Compute mean absolute pairwise SHAP interaction matrix.
-
-        Parameters
-        ----------
-        data : pd.DataFrame
-            Evaluation dataset.
-        features : List[str], optional
-            Subset of features to analyze.
-        max_samples : int
-            Number of evaluation samples.
-        coalesce_precipitation : bool
-            If True (default), coalesces collinear lagged precipitation features
-            (`precip_lag_1h`, `precip_3h_cumulative`) into `precipitation_mm`.
-
-        Returns
-        -------
-        Tuple[np.ndarray, List[str]]
-            (interaction_matrix_M_by_M, feature_names)
+        Compute (IPS-weighted when available) mean absolute pairwise SHAP interaction matrix.
         """
         self._ensure_explainer()
         active_features = features or self.feature_cols or list(data.columns)
         active_features = [c for c in active_features if c in data.columns]
 
+        w_series = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=float).ravel()
+            if len(w_arr) == len(data):
+                w_series = pd.Series(w_arr, index=data.index)
+
         if len(data) > max_samples:
             eval_df = data.sample(n=max_samples, random_state=random_state)
         else:
             eval_df = data
+
+        w_eval = None
+        if w_series is not None:
+            w_cand = w_series.loc[eval_df.index].to_numpy(dtype=float)
+            if len(w_cand) > 0 and float(np.sum(w_cand)) > 0.0:
+                w_eval = w_cand
 
         X_clean = self._clean_data(eval_df, active_features)
 
@@ -142,12 +136,16 @@ class InteractionQuantifier:
                 interaction_tensor = interaction_tensor[:, keep_mask, :][:, :, keep_mask]
                 active_features = [active_features[i] for i in keep_mask]
 
-            # Mean absolute interaction across all observations
-            mean_int_matrix = np.mean(np.abs(interaction_tensor), axis=0)
+            # Mean absolute interaction across all observations (IPS-weighted if provided)
+            abs_tensor = np.abs(interaction_tensor)
+            if w_eval is not None:
+                mean_int_matrix = np.average(abs_tensor, axis=0, weights=w_eval)
+            else:
+                mean_int_matrix = np.mean(abs_tensor, axis=0)
             return mean_int_matrix, active_features
         except Exception as e:
             logger.warning(
-                f"TreeSHAP interaction values computation failed ({e}); estimating bivariate interaction."
+                f"TreeSHAP interaction values computation failed ({e}); returning zero matrix."
             )
             M = len(active_features)
             mean_int_matrix = np.zeros((M, M))
@@ -160,15 +158,22 @@ class InteractionQuantifier:
         infra_feature: str = "is_dedicated_right_of_way",
         shock_percentile: float = 85.0,
         baseline_percentile: float = 15.0,
+        sample_weight: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Quantify the buffering mitigation effect provided by dedicated infrastructure
-        when subject to an operating or environmental shock.
+        Quantify the genuine difference-in-differences buffering interaction provided by
+        dedicated infrastructure when subject to an operating or environmental shock.
 
         Calculation:
-            Delta_mixed = E[f(X_shock, ROW=0)] - E[f(X_baseline, ROW=0)]
-            Delta_dedicated = E[f(X_shock, ROW=1)] - E[f(X_baseline, ROW=1)]
-            Buffering Metric = Delta_mixed - Delta_dedicated (seconds saved by ROW under shock)
+            Delta_mixed = E_w[f(X_shock, ROW=0)] - E_w[f(X_baseline, ROW=0)]
+            Delta_dedicated = E_w[f(X_shock, ROW=1)] - E_w[f(X_baseline, ROW=1)]
+            Slope Buffering = Delta_mixed - Delta_dedicated (honest signed interaction;
+                never silently substituted with level differences).
+            Level Diff at Shock = E_w[f(X_shock, ROW=0)] - E_w[f(X_shock, ROW=1)] (reported separately).
+
+        When infra_feature == 'is_dedicated_right_of_way' and 'is_tram' is present,
+        is_tram is held at 0 in BOTH arms (and restricted to bus rows when available)
+        so bus-lane ROW is never confounded with tram mode.
         """
         if shock_feature not in data.columns or infra_feature not in data.columns:
             raise KeyError(f"Columns '{shock_feature}' or '{infra_feature}' not in data.")
@@ -177,76 +182,99 @@ class InteractionQuantifier:
         active_cols = [c for c in eval_cols if c in data.columns]
         X = self._clean_data(data, active_cols)
 
-        shock_vals = X[shock_feature].to_numpy()
-        if (shock_vals > 0).mean() < 0.20 and (shock_vals > 0).sum() >= 3:
+        w = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=float).ravel()
+            if len(w_arr) == len(X) and float(np.sum(w_arr)) > 0.0:
+                w = w_arr
+
+        # Prevent is_tram mode confounding when analyzing dedicated bus-lane ROW
+        hold_bus_only = infra_feature == "is_dedicated_right_of_way" and "is_tram" in X.columns
+        if hold_bus_only:
+            bus_mask = (X["is_tram"] == 0).to_numpy()
+            if bus_mask.sum() >= 20:
+                X = X.loc[bus_mask].copy()
+                if w is not None:
+                    w = w[bus_mask]
+
+        def _wmean(arr: np.ndarray) -> float:
+            vals = np.asarray(arr, dtype=float)
+            if w is not None and len(w) == len(vals) and float(np.sum(w)) > 0.0:
+                return float(np.average(vals, weights=w))
+            return float(np.mean(vals))
+
+        shock_vals = X[shock_feature].dropna().to_numpy(dtype=float)
+        if len(shock_vals) == 0:
+            val_baseline, val_shock = 0.0, 0.0
+        elif (shock_vals > 0).mean() < 0.20 and (shock_vals > 0).sum() >= 3:
             val_baseline = 0.0
             val_shock = float(np.percentile(shock_vals[shock_vals > 0], shock_percentile))
         else:
             val_shock = float(np.percentile(shock_vals, shock_percentile))
             val_baseline = float(np.percentile(shock_vals, baseline_percentile))
 
-        # Counterfactual scenarios across the evaluation sample
         # 1. Mixed traffic (ROW=0) under baseline vs shock
         X_mixed_base = X.copy()
         X_mixed_base[infra_feature] = 0.0
-        if infra_feature == "is_dedicated_right_of_way" and "is_tram" in X_mixed_base.columns:
+        if hold_bus_only:
             X_mixed_base["is_tram"] = 0.0
         X_mixed_base[shock_feature] = val_baseline
-        pred_mixed_base = np.mean(self.model.predict(X_mixed_base))
+        pred_mixed_base = _wmean(self.model.predict(X_mixed_base))
 
         X_mixed_shock = X.copy()
         X_mixed_shock[infra_feature] = 0.0
-        if infra_feature == "is_dedicated_right_of_way" and "is_tram" in X_mixed_shock.columns:
+        if hold_bus_only:
             X_mixed_shock["is_tram"] = 0.0
         X_mixed_shock[shock_feature] = val_shock
-        pred_mixed_shock = np.mean(self.model.predict(X_mixed_shock))
+        pred_mixed_shock = _wmean(self.model.predict(X_mixed_shock))
 
         delta_mixed = float(pred_mixed_shock - pred_mixed_base)
 
-        # 2. Dedicated ROW (ROW=1) under baseline vs shock
+        # 2. Dedicated ROW (ROW=1) under baseline vs shock (symmetric is_tram=0)
         X_ded_base = X.copy()
         X_ded_base[infra_feature] = 1.0
+        if hold_bus_only:
+            X_ded_base["is_tram"] = 0.0
         X_ded_base[shock_feature] = val_baseline
-        pred_ded_base = np.mean(self.model.predict(X_ded_base))
+        pred_ded_base = _wmean(self.model.predict(X_ded_base))
 
         X_ded_shock = X.copy()
         X_ded_shock[infra_feature] = 1.0
+        if hold_bus_only:
+            X_ded_shock["is_tram"] = 0.0
         X_ded_shock[shock_feature] = val_shock
-        pred_ded_shock = np.mean(self.model.predict(X_ded_shock))
+        pred_ded_shock = _wmean(self.model.predict(X_ded_shock))
 
         delta_dedicated = float(pred_ded_shock - pred_ded_base)
 
-        # Buffering effect: delay escalation prevented by dedicated ROW (or direct shock-regime savings)
+        # Honest signed difference-in-differences buffering metric (no silent fallback swap)
         slope_buffering = float(delta_mixed - delta_dedicated)
-        shock_regime_savings = float(pred_mixed_shock - pred_ded_shock)
-        if delta_mixed > 0 and slope_buffering > 0:
-            buffering_seconds = slope_buffering
-            mitigation_pct = float((buffering_seconds / delta_mixed) * 100.0)
-        elif pred_mixed_shock > 0 and shock_regime_savings > 0:
-            buffering_seconds = shock_regime_savings
-            mitigation_pct = float((buffering_seconds / pred_mixed_shock) * 100.0)
-        else:
-            buffering_seconds = slope_buffering
-            mitigation_pct = (
-                float((buffering_seconds / delta_mixed * 100.0)) if delta_mixed > 0 else 0.0
-            )
+        level_diff_at_shock = float(pred_mixed_shock - pred_ded_shock)
+        shock_escalates = bool(delta_mixed > 1e-6)
+        mitigation_pct = (
+            float((slope_buffering / delta_mixed) * 100.0) if shock_escalates else 0.0
+        )
 
         res = {
             "shock_feature": shock_feature,
             "infra_feature": infra_feature,
+            "bus_only_controlled": hold_bus_only,
             "baseline_value": round(val_baseline, 2),
             "shock_value": round(val_shock, 2),
             "pred_mixed_shock_s": round(float(pred_mixed_shock), 2),
             "pred_dedicated_shock_s": round(float(pred_ded_shock), 2),
-            "shock_regime_savings_s": round(shock_regime_savings, 2),
+            "level_diff_at_shock_s": round(level_diff_at_shock, 2),
+            "shock_regime_savings_s": round(level_diff_at_shock, 2),
             "delay_increase_mixed_traffic_s": round(delta_mixed, 2),
             "delay_increase_dedicated_row_s": round(delta_dedicated, 2),
-            "buffering_effect_seconds_saved": round(buffering_seconds, 2),
+            "shock_escalates_in_mixed_traffic": shock_escalates,
+            "buffering_effect_seconds_saved": round(slope_buffering, 2),
             "buffering_mitigation_pct": round(mitigation_pct, 1),
         }
         logger.info(
-            f"Infrastructure Buffering for '{shock_feature}': Dedicated ROW mitigates "
-            f"{buffering_seconds:.2f}s of delay escalation ({mitigation_pct:.1f}% reduction)."
+            f"Infrastructure Buffering for '{shock_feature}': signed slope_buffering="
+            f"{slope_buffering:+.2f}s ({mitigation_pct:+.1f}% of mixed escalation {delta_mixed:+.2f}s), "
+            f"level_diff_at_shock={level_diff_at_shock:+.2f}s."
         )
         return res
 
@@ -257,10 +285,12 @@ class InteractionQuantifier:
         data: Optional[pd.DataFrame] = None,
         output_path: Optional[str] = None,
         n_points: int = 40,
+        sample_weight: Optional[Any] = None,
     ) -> str:
         """
         Plot 2D interaction curve comparing predicted delay escalation under shock_feature
-        across Mixed Traffic (ROW=0) vs Dedicated Infrastructure (ROW=1).
+        across Mixed Traffic (ROW=0) vs Dedicated Infrastructure (ROW=1), holding is_tram=0
+        symmetrically when evaluating bus-lane ROW.
         """
         if data is None or shock_feature not in data.columns:
             raise ValueError(
@@ -274,7 +304,27 @@ class InteractionQuantifier:
         active_cols = [c for c in eval_cols if c in data.columns]
         X = self._clean_data(data, active_cols)
 
-        shock_vals = X[shock_feature].to_numpy()
+        w = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=float).ravel()
+            if len(w_arr) == len(X) and float(np.sum(w_arr)) > 0.0:
+                w = w_arr
+
+        hold_bus_only = infra_feature == "is_dedicated_right_of_way" and "is_tram" in X.columns
+        if hold_bus_only:
+            bus_mask = (X["is_tram"] == 0).to_numpy()
+            if bus_mask.sum() >= 20:
+                X = X.loc[bus_mask].copy()
+                if w is not None:
+                    w = w[bus_mask]
+
+        def _wmean(arr: np.ndarray) -> float:
+            vals = np.asarray(arr, dtype=float)
+            if w is not None and len(w) == len(vals) and float(np.sum(w)) > 0.0:
+                return float(np.average(vals, weights=w))
+            return float(np.mean(vals))
+
+        shock_vals = X[shock_feature].dropna().to_numpy(dtype=float)
         if (shock_vals > 0).mean() < 0.20 and (shock_vals > 0).sum() >= 3:
             x_grid = np.linspace(0.0, float(np.percentile(shock_vals[shock_vals > 0], 98)), n_points)
         else:
@@ -289,13 +339,15 @@ class InteractionQuantifier:
 
             X_mixed = X_temp.copy()
             X_mixed[infra_feature] = 0.0
-            if infra_feature == "is_dedicated_right_of_way" and "is_tram" in X_mixed.columns:
+            if hold_bus_only:
                 X_mixed["is_tram"] = 0.0
-            preds_mixed.append(float(np.mean(self.model.predict(X_mixed))))
+            preds_mixed.append(_wmean(self.model.predict(X_mixed)))
 
             X_ded = X_temp.copy()
             X_ded[infra_feature] = 1.0
-            preds_dedicated.append(float(np.mean(self.model.predict(X_ded))))
+            if hold_bus_only:
+                X_ded["is_tram"] = 0.0
+            preds_dedicated.append(_wmean(self.model.predict(X_ded)))
 
         preds_mixed = np.array(preds_mixed)
         preds_dedicated = np.array(preds_dedicated)
@@ -317,6 +369,7 @@ class InteractionQuantifier:
         shock_features: Optional[List[str]] = None,
         infra_feature: str = "is_dedicated_right_of_way",
         output_dir: str = "reports/figures/xai",
+        sample_weight: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Execute full interaction quantification suite across key shock features.
@@ -337,10 +390,19 @@ class InteractionQuantifier:
                 continue
 
             buffering_res = self.compute_buffering_effect(
-                data, shock_feature=sf, infra_feature=infra_feature
+                data,
+                shock_feature=sf,
+                infra_feature=infra_feature,
+                sample_weight=sample_weight,
             )
             chart_path = os.path.join(output_dir, f"interaction_{sf}_vs_dedicated_row.png")
-            self.plot_interaction(sf, infra_feature, data=data, output_path=chart_path)
+            self.plot_interaction(
+                sf,
+                infra_feature,
+                data=data,
+                output_path=chart_path,
+                sample_weight=sample_weight,
+            )
             buffering_res["chart_path"] = chart_path
             results[sf] = buffering_res
 
@@ -399,18 +461,22 @@ def run_interaction_pipeline(
     gbm = GradientBoostingBenchmark(target_col=target_col, model_type="lightgbm", objective=objective)
     gbm.train(train_df, val_df, valid_features, n_estimators=200)
 
+    # Strictly held-out test split (never fall back to val/train data) with IPS weights
     eval_df = test_df[valid_features]
-    if "precipitation_mm" in eval_df.columns and (eval_df["precipitation_mm"] > 0).sum() < 20:
-        eval_df = pd.concat([val_df[valid_features], test_df[valid_features]], ignore_index=True)
-        if (eval_df["precipitation_mm"] > 0).sum() < 20:
-            eval_df = df[valid_features]
+    w_test = (
+        test_df["inverse_sampling_weight"].to_numpy(dtype=float)
+        if "inverse_sampling_weight" in test_df.columns
+        else None
+    )
 
     quantifier = InteractionQuantifier(gbm)
-    suite_res = quantifier.run_suite(eval_df, output_dir=out_dir_str)
+    suite_res = quantifier.run_suite(eval_df, output_dir=out_dir_str, sample_weight=w_test)
 
-    # Also compute exact TreeSHAP interaction matrix and export to reports/tables/xai/
+    # Also compute exact TreeSHAP interaction matrix (IPS-weighted) and export to reports/tables/xai/
     try:
-        int_mat, feat_names = quantifier.compute_interaction_matrix(eval_df, max_samples=500)
+        int_mat, feat_names = quantifier.compute_interaction_matrix(
+            eval_df, max_samples=500, sample_weight=w_test
+        )
         tables_xai_dir = str(paths.tables_dir / "xai")
         os.makedirs(tables_xai_dir, exist_ok=True)
         int_df = pd.DataFrame(int_mat, index=feat_names, columns=feat_names)

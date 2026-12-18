@@ -1,4 +1,4 @@
-model,val_mae,val_rmse,val_medae,val_wape,val_r2,val_mae_dry,val_mae_rain,val_mae_peak,val_mae_offpeak
-TWFE Panel Regression,28.1359,43.4774,19.3492,98.4609,0.0213,28.01,28.47,31.1,26.46
-LightGBM Regressor,26.1564,41.4467,17.3712,91.5339,0.1106,26.04,26.46,29.06,24.51
-CatBoost Regressor,26.8031,42.2026,17.8729,93.7971,0.0779,26.68,27.14,29.79,25.11
+model,test_mae,test_rmse,test_medae,test_p95_error,test_wape,test_r2,test_mae_dry,test_mae_rain,test_mae_peak,test_mae_offpeak
+TWFE Panel Regression,27.8221,42.6549,19.2658,76.3135,98.5741,0.0225,27.71,28.12,30.54,26.26
+LightGBM Regressor,25.8541,40.6284,17.4894,71.8705,91.6015,0.1132,25.75,26.14,28.55,24.3
+CatBoost Regressor,26.7177,41.6489,18.1398,73.929,94.6612,0.0681,26.6,27.03,29.49,25.13

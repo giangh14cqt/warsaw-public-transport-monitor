@@ -151,6 +151,60 @@ class TestCounterfactualDiagnostics(unittest.TestCase):
         self.assertTrue(os.path.exists(policy_plot))
         self.assertGreater(os.path.getsize(policy_plot), 5000)
 
+    def test_no_hardcoded_upstream_inflation_no_clamping_and_bus_only_row(self):
+        """Verify ML savings exclude hardcoded upstream subtraction, preserve negative shifts, and filter ROW to ROW==0."""
+        # Constant-prediction dummy model: reducing prev_stop_delay by 240s has ZERO ML link effect!
+        class _ConstantModel:
+            def predict(self, X):
+                # Return higher delay when headway_deviation == 0 to verify negative savings are NOT clamped
+                return np.where(X["headway_deviation"].to_numpy(dtype=float) == 0.0, 15.0, 10.0)
+
+        diag = CounterfactualDiagnostics(_ConstantModel(), self.features, target_col="delta_t_run")
+        df_check = pd.DataFrame(
+            [
+                {
+                    "prev_stop_delay": 400.0,
+                    "headway_deviation": 50.0,
+                    "is_dedicated_right_of_way": 0.0,
+                    "signalized_intersection_count": 4.0,
+                    "precipitation_mm": 0.0,
+                    "is_tram": 0.0,
+                    "route_id": "186",
+                    "arrival_delay_seconds": 410.0,
+                    "delta_t_run": 10.0,
+                },
+                {
+                    "prev_stop_delay": 400.0,
+                    "headway_deviation": 50.0,
+                    "is_dedicated_right_of_way": 1.0,
+                    "signalized_intersection_count": 4.0,
+                    "precipitation_mm": 0.0,
+                    "is_tram": 1.0,
+                    "route_id": "17",
+                    "arrival_delay_seconds": 410.0,
+                    "delta_t_run": 10.0,
+                },
+            ]
+        )
+        batch_df, summary = diag.run_severe_delay_batch_diagnostics(
+            df_check, delay_threshold=300.0, max_samples=10, target_on_time=120.0
+        )
+        # 1. Upstream ML savings must be 0.0 (NOT inflated by hardcoded ~260s upstream subtraction!)
+        self.assertAlmostEqual(summary["mean_delay_reduction_seconds"]["upstream_delay_absorption"], 0.0, places=6)
+        self.assertGreater(summary["mean_exogenous_upstream_reduction_seconds"], 200.0)
+        # 2. Worsening headway intervention (-5.0s) must NOT be clamped to 0.0 and must show pct_worsened == 1.0
+        self.assertAlmostEqual(summary["mean_delay_reduction_seconds"]["headway_regularization"], -5.0, places=6)
+        self.assertAlmostEqual(summary["pct_worsened"]["headway_regularization"], 1.0, places=6)
+        # 3. Only the ROW==0 bus counts as applicable for dedicated_row_upgrade
+        self.assertEqual(summary["dedicated_row_applicable_incidents"], 1)
+        self.assertEqual(summary["methodology"], "rule_based_ceteris_paribus_sensitivity_analysis")
+
+        # 4. Policy summary plot must render cleanly with negative signed savings (no clipping)
+        neg_plot = os.path.join(self.output_dir, "policy_summary_negative.png")
+        diag.plot_policy_remedy_summary(summary, output_path=neg_plot)
+        self.assertTrue(os.path.exists(neg_plot))
+        self.assertGreater(os.path.getsize(neg_plot), 5000)
+
 
 if __name__ == "__main__":
     unittest.main()
