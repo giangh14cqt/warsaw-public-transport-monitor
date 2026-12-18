@@ -1,21 +1,21 @@
 {
   "total_incidents_analyzed": 50,
-  "mean_observed_delay": 462.36,
-  "mean_predicted_delay": 4.503034104204617,
-  "mean_predicted_arrival_delay": 430.78303410420466,
+  "mean_observed_delay": 489.0,
+  "mean_predicted_delay": 10.031029857812701,
+  "mean_predicted_arrival_delay": 447.19102985781274,
   "on_time_recovery_rates": {
     "dedicated_row_upgrade": 0.0,
     "headway_regularization": 0.0,
-    "upstream_delay_absorption": 0.56,
+    "upstream_delay_absorption": 0.4,
     "transit_signal_priority": 0.0,
-    "joint_multimodal_remedy": 0.56
+    "joint_multimodal_remedy": 0.4
   },
   "mean_delay_reduction_seconds": {
-    "dedicated_row_upgrade": 0.8849828998919265,
-    "headway_regularization": 0.9379788420286377,
-    "upstream_delay_absorption": 295.12336096954044,
-    "transit_signal_priority": 2.125174152393939,
-    "joint_multimodal_remedy": 303.8237191672686
+    "dedicated_row_upgrade": 1.0568584062794013,
+    "headway_regularization": 1.9909893055502192,
+    "upstream_delay_absorption": 306.5535161090567,
+    "transit_signal_priority": 1.5354707956046907,
+    "joint_multimodal_remedy": 312.7921223705458
   },
   "dice_case_study_counterfactuals_found": 0
 }

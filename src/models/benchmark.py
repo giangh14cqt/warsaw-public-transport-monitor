@@ -3,6 +3,7 @@ Comparative Benchmark Runner: TWFE vs. LightGBM vs. CatBoost.
 Executes purged temporal block validation and outputs comparative performance metrics.
 """
 
+import gc
 import logging
 import os
 from typing import Dict, List, Optional
@@ -100,28 +101,31 @@ def run_benchmark(
     target : Optional[str]
         Target column name: 'arrival_delay_seconds' or 'delta_t_run'.
     """
-    df = feature_mart_df.copy()
+    df = feature_mart_df
 
     # 1. Terminal Layover Filtering (Removes statutory driver layovers at pętle)
     if exclude_terminals:
         if "is_terminal_stop" in df.columns:
             n_before = len(df)
-            df = df[df["is_terminal_stop"] == False].copy()
-            logger.info(
-                f"Filtered {n_before - len(df):,} terminal layover stops via is_terminal_stop flag."
-            )
+            if df["is_terminal_stop"].any():
+                df = df[df["is_terminal_stop"] == False].copy()
+                logger.info(
+                    f"Filtered {n_before - len(df):,} terminal layover stops via is_terminal_stop flag."
+                )
         elif "trip_progress" in df.columns:
             n_before = len(df)
-            df = df[df["trip_progress"] < 0.99].copy()
-            logger.info(
-                f"Filtered {n_before - len(df):,} terminal layover stops via trip_progress < 0.99."
-            )
+            if (df["trip_progress"] >= 0.99).any():
+                df = df[df["trip_progress"] < 0.99].copy()
+                logger.info(
+                    f"Filtered {n_before - len(df):,} terminal layover stops via trip_progress < 0.99."
+                )
 
     # 2. Cohort Filtering
     if cohort and cohort != "all":
         cohort_series = classify_cohort(df)
-        df["_cohort"] = cohort_series
-        df = df[df["_cohort"] == cohort].drop(columns=["_cohort"]).copy()
+        mask = cohort_series == cohort
+        if not mask.all():
+            df = df[mask].copy()
         logger.info(f"Filtered dataset to cohort '{cohort}': {len(df):,} records remaining.")
 
     if len(df) > sample_size and sample_size > 0 and "inverse_sampling_weight" not in df.columns:
@@ -136,6 +140,8 @@ def run_benchmark(
 
     splitter = PurgedTemporalBlockSplitter(embargo_minutes=30.0, purge_trips=True)
     train_df, val_df, test_df = splitter.split(df, train_ratio=0.6, val_ratio=0.2)
+    del df
+    gc.collect()
     audit = splitter.verify_no_leakage(train_df, val_df, test_df, raise_on_error=True)
     logger.info(
         f"Validation audit verified: Zero leakage across {audit['train_rows']} train, "
@@ -166,6 +172,8 @@ def run_benchmark(
         fallback_y_pred=twfe_val_preds,
         fallback_df=val_df if has_val_fallback else None,
     )
+    del twfe, twfe_preds, twfe_val_preds
+    gc.collect()
 
     # 2. LightGBM Non-Linear Regressor
     logger.info(f"Training LightGBM regressor (objective={objective})...")
@@ -184,6 +192,8 @@ def run_benchmark(
         fallback_y_pred=lgb_val_preds,
         fallback_df=val_df if has_val_fallback else None,
     )
+    del lgb_gbm, lgb_preds, lgb_val_preds
+    gc.collect()
 
     # 3. CatBoost Non-Linear Regressor
     logger.info(f"Training CatBoost regressor (objective={objective})...")
@@ -202,6 +212,8 @@ def run_benchmark(
         fallback_y_pred=cb_val_preds,
         fallback_df=val_df if has_val_fallback else None,
     )
+    del cb_gbm, cb_preds, cb_val_preds, train_df, val_df, test_df
+    gc.collect()
 
     benchmark_summary = pd.DataFrame(
         [

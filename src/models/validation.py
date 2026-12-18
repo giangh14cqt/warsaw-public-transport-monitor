@@ -164,10 +164,13 @@ class PurgedTemporalBlockSplitter:
             return df.copy(), df.copy(), df.copy()
 
         time_col = self._resolve_time_col(df)
-        # Sort chronologically
-        df_sorted = df.sort_values(by=time_col).copy()
-        if not pd.api.types.is_datetime64_any_dtype(df_sorted[time_col]):
-            df_sorted[time_col] = pd.to_datetime(df_sorted[time_col])
+        # Sort chronologically (avoid full-DataFrame copy if already monotonic datetime)
+        if pd.api.types.is_datetime64_any_dtype(df[time_col]) and df[time_col].is_monotonic_increasing:
+            df_sorted = df
+        else:
+            df_sorted = df.sort_values(by=time_col).copy()
+            if not pd.api.types.is_datetime64_any_dtype(df_sorted[time_col]):
+                df_sorted[time_col] = pd.to_datetime(df_sorted[time_col])
 
         # Auto-scale embargo for short temporal spans (< 4 hours) to prevent partition starvation
         embargo_mins = self.embargo_minutes if embargo_minutes is None else float(embargo_minutes)

@@ -152,6 +152,7 @@ def downcast_dataframe(df: pd.DataFrame) -> pd.DataFrame:
             "corridor_name",
             "event_type",
             "confidence",
+            "route_id",
         ):
             df[col] = df[col].astype("category")
     return df
@@ -165,6 +166,9 @@ def load_feature_mart_sample(
     seed: int = 42,
     downcast_memory: bool = True,
     con: Optional[duckdb.DuckDBPyConnection] = None,
+    columns: Optional[list] = None,
+    order_by: Optional[str] = None,
+    hash_trip_id: bool = False,
 ) -> pd.DataFrame:
     """
     Loads a representative sample from a feature mart Parquet file or multi-month glob.
@@ -205,7 +209,29 @@ def load_feature_mart_sample(
 
         if sample_size <= 0 or strategy == "none":
             logger.info(f"Loading FULL dataset from {mart_path}...")
-            query = f"SELECT *, 1.0::DOUBLE AS inverse_sampling_weight FROM '{mart_path}' {where_clause}"
+            if columns:
+                # Filter requested columns against actual Parquet schema
+                schema_rows = con.execute(f"DESCRIBE SELECT * FROM '{mart_path}'").fetchall()
+                schema_map = {r[0]: r[1].upper() for r in schema_rows}
+                select_exprs = []
+                for col in columns:
+                    if col not in schema_map:
+                        continue
+                    col_type = schema_map[col]
+                    if hash_trip_id and col == "trip_id":
+                        select_exprs.append("hash(trip_id) AS trip_id")
+                    elif downcast_memory and col_type == "DOUBLE":
+                        select_exprs.append(f'CAST("{col}" AS FLOAT) AS "{col}"')
+                    elif downcast_memory and col_type == "BIGINT":
+                        select_exprs.append(f'CAST("{col}" AS INTEGER) AS "{col}"')
+                    else:
+                        select_exprs.append(f'"{col}"')
+                select_sql = ", ".join(select_exprs) if select_exprs else "*"
+            else:
+                select_sql = "*"
+            order_sql = f"ORDER BY {order_by}" if order_by else ""
+            weight_cast = "FLOAT" if downcast_memory else "DOUBLE"
+            query = f"SELECT {select_sql}, 1.0::{weight_cast} AS inverse_sampling_weight FROM '{mart_path}' {where_clause} {order_sql}"
             df = con.execute(query).df()
             if downcast_memory and not df.empty:
                 df = downcast_dataframe(df)

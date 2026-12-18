@@ -423,16 +423,131 @@ def run_stage_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     objective = getattr(args, "objective", "huber")
     target_var = getattr(args, "target", None)
 
-    con = duckdb.connect()
+    output_dir = getattr(args, "output_dir", "reports")
+    tables_dir = os.path.join(output_dir, "tables")
+    os.makedirs(tables_dir, exist_ok=True)
+    summary_csv = os.path.join(tables_dir, "benchmark_comparison.csv")
+
+    from src.core.config import features as feat_cfg
+    from src.fusion.sampling import load_feature_mart_sample
+
     range_lbl = (
         f" ({start_date or 'earliest'} to {end_date or 'latest'})"
         if (start_date or end_date)
         else ""
     )
+
+    # Memory-safe streaming path for full-population stratified benchmark:
+    # Push column projection, terminal filtering, cohort filtering, and chronological sort
+    # down into DuckDB one cohort at a time so 34M+ rows never exceed 16 GB RAM.
+    is_full_population = sample_size <= 0 or sampling_strategy == "none"
+    if cohort_arg == "stratified" and is_full_population:
+        import gc
+
+        import pandas as pd
+
+        target_cohorts = ["pooled", "urban_tram", "urban_bus", "suburban_bus", "night_bus"]
+        needed_cols = list(
+            dict.fromkeys(
+                [
+                    "arrival_ts",
+                    "trip_id",
+                    "route_id",
+                    "transit_cohort",
+                    "is_terminal_stop",
+                    target_var or "delta_t_run",
+                    "delta_t_run",
+                    "arrival_delay_seconds",
+                ]
+                + list(feat_cfg.benchmark_features)
+            )
+        )
+        base_conds = []
+        if date_where_sql:
+            stripped = date_where_sql.strip()
+            if stripped.upper().startswith("WHERE "):
+                stripped = stripped[6:].strip()
+            if stripped:
+                base_conds.append(f"({stripped})")
+        if exclude_terminals:
+            base_conds.append("(is_terminal_stop = FALSE)")
+
+        logger.info(
+            f"Executing memory-safe full-population stratified benchmark from {mart_path}{range_lbl} "
+            f"(DuckDB column/cohort pushdown, objective={objective}, target={target_var or 'delta_t_run'})..."
+        )
+        all_results = []
+        for c in target_cohorts:
+            logger.info(f"\n{'=' * 70}\nRunning benchmark for cohort: {c.upper()}\n{'=' * 70}")
+            conds = list(base_conds)
+            if c != "pooled":
+                conds.append(f"(transit_cohort = '{c}')")
+            where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+
+            con = duckdb.connect()
+            try:
+                df_cohort = load_feature_mart_sample(
+                    mart_path=mart_path,
+                    sample_size=0,
+                    strategy="none",
+                    date_where_sql=where_sql,
+                    downcast_memory=True,
+                    con=con,
+                    columns=needed_cols,
+                    order_by="arrival_ts",
+                    hash_trip_id=True,
+                )
+            finally:
+                con.close()
+
+            if df_cohort.empty:
+                logger.warning(f"Cohort '{c}' returned 0 rows; skipping.")
+                continue
+
+            try:
+                summary = run_benchmark(
+                    df_cohort,
+                    sample_size=0,
+                    cohort="all",
+                    exclude_terminals=False,
+                    objective=objective,
+                    target=target_var,
+                )
+                summary.insert(0, "cohort", c)
+                all_results.append(summary)
+            except Exception as e:
+                logger.error(f"Failed benchmark for cohort {c}: {e}")
+            finally:
+                del df_cohort
+                gc.collect()
+
+        cohort_df = pd.concat(all_results, ignore_index=True) if all_results else pd.DataFrame()
+        cohort_csv = os.path.join(tables_dir, "benchmark_by_cohort.csv")
+        cohort_df.to_csv(cohort_csv, index=False)
+        logger.info(f"Stratified cohort benchmark table exported to {cohort_csv}")
+
+        if not cohort_df.empty and "cohort" in cohort_df.columns:
+            pooled_df = (
+                cohort_df[cohort_df["cohort"] == "pooled"]
+                .drop(columns=["cohort"])
+                .reset_index(drop=True)
+            )
+            pooled_df.to_csv(summary_csv, index=False)
+            logger.info(f"Pooled benchmark comparison table exported to {summary_csv}")
+        summary_df = cohort_df
+        duration = time.time() - t0
+        print("\n" + summary_df.to_string(index=False) + "\n")
+        return {
+            "status": "success",
+            "duration_seconds": duration,
+            "summary_csv": summary_csv,
+            "benchmark_results": summary_df.to_dict(orient="records"),
+        }
+
+    con = duckdb.connect()
     logger.info(
         f"Loading {sample_size:,} sample rows ({sampling_strategy}) from {mart_path}{range_lbl}..."
     )
-    from src.fusion.sampling import load_feature_mart_sample
 
     try:
         df_sample = load_feature_mart_sample(
@@ -444,11 +559,6 @@ def run_stage_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
         )
     finally:
         con.close()
-
-    output_dir = getattr(args, "output_dir", "reports")
-    tables_dir = os.path.join(output_dir, "tables")
-    os.makedirs(tables_dir, exist_ok=True)
-    summary_csv = os.path.join(tables_dir, "benchmark_comparison.csv")
 
     if df_sample.empty:
         logger.warning(f"Feature mart at {mart_path} contains 0 records; skipping benchmark.")

@@ -79,16 +79,14 @@ class GradientBoostingBenchmark:
         cat_cols: Optional[List[str]] = None,
         is_training: bool = False,
     ) -> Tuple[pd.DataFrame, Optional[np.ndarray]]:
-        """Preprocess features and encode categoricals."""
-        data = df.copy()
-
-        # Target extraction
+        """Preprocess features and encode categoricals (memory-efficient float32)."""
+        # Target extraction without copying the full input DataFrame
         y = None
-        if self.target_col in data.columns:
-            y = data[self.target_col].to_numpy(dtype=float)
+        if self.target_col in df.columns:
+            y = df[self.target_col].to_numpy(dtype=np.float32)
 
-        active_feats = [c for c in feature_cols if c in data.columns]
-        X = data[active_feats].copy()
+        active_feats = [c for c in feature_cols if c in df.columns]
+        X = df[active_feats].copy()
 
         # Categorical columns
         detected_cat = cat_cols or [
@@ -107,12 +105,13 @@ class GradientBoostingBenchmark:
                 else:
                     X[col] = X[col].astype(str).fillna("missing")
             elif X[col].dtype == bool:
-                X[col] = X[col].astype(float)
+                X[col] = X[col].astype(np.float32)
             else:
-                # Numeric column: fill NaNs with 0.0 or let trees handle NaNs
+                # Numeric column: fill NaNs with 0.0 and keep compact float32
                 if X[col].isna().any():
                     X[col] = X[col].fillna(0.0)
-                X[col] = X[col].astype(float)
+                if X[col].dtype != np.float32:
+                    X[col] = X[col].astype(np.float32)
 
                 if self.winsorize and col in WINSOR_CANDIDATES:
                     if is_training:
